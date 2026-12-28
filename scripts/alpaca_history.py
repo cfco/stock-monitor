@@ -308,6 +308,79 @@ def _same_day_bars(rows_desc, session_aware=False):
     return kept
 
 
+def _bar_number(bar, key):
+    """bar 数值字段安全取值（坏数据按 0 处理，不能让一只股票拖垮整根K线）"""
+    try:
+        return float(bar.get(key) or 0)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def _trade_date_start_iso(day):
+    """交易日 → bar 时间戳（00:00 ET；北京时间仍是同一天，标签不会错日）"""
+    start = datetime.datetime.combine(day, datetime.time(0, 0), tzinfo=TZ_ET)
+    return start.astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _merge_daily_sessions(day_rows, overnight_rows):
+    """IEX 日盘日K + BOATS 夜盘日K → 一个完整交易日的日K
+
+    美股交易日从前一晚 20:00（夜盘）到当日 20:00（盘后结束），免费档没有
+    SIP 全市场日K，单看任一条 feed 都缺半个交易日：
+      - open 取夜盘开盘（更早），close 取日盘收盘（更晚）
+      - high/low 取两端极值，volume 相加（两个场所各自的部分成交量）
+    bar 时间戳统一归一到交易日 00:00 ET，并按交易日降序返回。
+    """
+    merged = {}
+
+    def _put(day, row, is_overnight):
+        o = _bar_number(row, 'o')
+        h = _bar_number(row, 'h')
+        l = _bar_number(row, 'l')
+        c = _bar_number(row, 'c')
+        item = merged.get(day)
+        if item is None:
+            merged[day] = {'o': o, 'h': h, 'l': l, 'c': c,
+                           'v': _bar_number(row, 'v')}
+            return
+        if is_overnight and o > 0:
+            item['o'] = o                      # 夜盘更早：交易日开盘价在夜盘
+        elif not is_overnight and c > 0:
+            item['c'] = c                      # 日盘更晚：收盘价取日盘
+        item['h'] = max(item['h'], h)
+        lows = [x for x in (item['l'], l) if x > 0]
+        item['l'] = min(lows) if lows else 0.0
+        item['v'] += _bar_number(row, 'v')
+
+    # 先放日盘再放夜盘：_put 依赖这个顺序决定 open/close 取哪边
+    for row in day_rows or []:
+        t = _parse_iso(row.get('t')) if isinstance(row, dict) else None
+        if t is None:
+            continue
+        _put(t.astimezone(TZ_ET).date(), row, False)
+    for row in overnight_rows or []:
+        t = _parse_iso(row.get('t')) if isinstance(row, dict) else None
+        if t is None:
+            continue
+        _put(_session_date(t.astimezone(TZ_ET)), row, True)
+
+    return [{'t': _trade_date_start_iso(day), **merged[day]}
+            for day in sorted(merged, reverse=True)]
+
+
+def _fetch_overnight_daily(symbol, count, start):
+    """夜盘日K（BOATS，延迟 15 分钟）；取不到返回 []，日K退回日盘口径"""
+    data = _http_get(f'/stocks/{urllib.parse.quote(symbol)}/bars', {
+        'timeframe': '1Day',
+        'limit': min(count + 1, 1000),
+        'sort': 'desc',
+        'feed': FEED_BOATS,
+        'adjustment': 'raw',
+        'start': start,
+    })
+    return (data or {}).get('bars') or []
+
+
 def _close_of(bar):
     """取日K收盘价；坏数据返回 None。
     原先是 bars_desc[1]['c'] 裸下标，一根缺字段的 bar 会让整批美股快照抛出去，
@@ -706,8 +779,14 @@ def get_kline(code, period='1min', count=60):
 
     # 日K顺手更新昨收缓存（挂机跨日时保持涨跌幅基准新鲜）
     if period == 'daily':
+        # 昨收必须用「日盘收盘」口径，所以在合并夜盘之前算 —— 合并后当天
+        # 最新价会变成夜盘价，涨跌幅会被算成 0
         prev, _ = _resolve_prev_close(rows)
         _set_prev_close(symbol, prev)
+        # 日K 补夜盘：交易日从 20:00 开始，免费档得把日盘/夜盘两条 feed 拼起来
+        rows = _merge_daily_sessions(rows, _fetch_overnight_daily(symbol, count, start))
+        if count > 0:
+            rows = rows[:count]
 
     out = []
     for r in rows:                              # rows 为降序，反转成升序画图

@@ -1,7 +1,7 @@
 [project]
 name = "stock-monitor"
-version = "5.5.1"
-description = "Stock Monitor 桌面悬浮窗版 v5.5.1"
+version = "5.5.2"
+description = "Stock Monitor 桌面悬浮窗版 v5.5.2"
 requires-python = ">=3.10"
 dependencies = [
     "PySide6-Essentials>=6.5.0",

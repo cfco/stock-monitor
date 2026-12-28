@@ -133,6 +133,43 @@ def test_quote_feed_switches_at_overnight():
     assert H._quote_feed(datetime.datetime(2026, 12, 21, 12, 0, tzinfo=H.TZ_ET)) == H.FEED
 
 
+def test_daily_bar_merges_overnight_into_one_trading_day(monkeypatch):
+    """美股交易日 = 前一晚 20:00 夜盘 → 当日 20:00 盘后：
+    日K open 取夜盘、close 取日盘、高低取两端极值、成交量相加；
+    04:00 前当天只有夜盘 bar 也要出现在日K里"""
+    H.configure('k', 's')
+
+    def fake_get(path, params=None, **kwargs):
+        if params.get('feed') == H.FEED_BOATS:
+            return {'bars': [
+                {'t': '2026-12-28T01:00:00Z', 'o': 344.89, 'h': 345.01,
+                 'l': 344.18, 'c': 344.92, 'v': 6595},     # 12-27 20:00 ET → 交易日 12-28
+                {'t': '2026-12-24T01:00:00Z', 'o': 342.71, 'h': 343.5,
+                 'l': 342.71, 'c': 343.1, 'v': 7066},      # 12-23 20:00 ET → 交易日 12-24
+            ]}
+        return {'bars': [
+            {'t': '2026-12-24T05:00:00Z', 'o': 343.62, 'h': 345.83,
+             'l': 342.67, 'c': 345.83, 'v': 454754},       # 12-24 日盘
+            {'t': '2026-12-23T05:00:00Z', 'o': 342.465, 'h': 343.09,
+             'l': 340.48, 'c': 342.27, 'v': 648755},       # 12-23 日盘
+        ]}
+
+    monkeypatch.setattr(H, '_http_get', fake_get)
+    rows = H.get_kline('ZDAILY', 'daily', 3)
+
+    assert [r['time'] for r in rows] == ['12-23', '12-24', '12-28']
+    overnight_only = rows[-1]                          # 04:00 前的当天：只有夜盘
+    assert (overnight_only['open'], overnight_only['high'],
+            overnight_only['low'], overnight_only['close']) == (344.89, 345.01, 344.18, 344.92)
+    assert overnight_only['volume'] == 6595
+
+    merged = rows[1]                                   # 12-24：夜盘 + 日盘合成一根
+    assert merged['open'] == 342.71                    # 开盘取夜盘
+    assert merged['close'] == 345.83                   # 收盘取日盘
+    assert merged['high'] == 345.83 and merged['low'] == 342.67
+    assert merged['volume'] == 454754 + 7066
+
+
 def test_daily_bars_limit_is_total_not_per_symbol(monkeypatch):
     """Alpaca 批量日K的 limit 是整次请求的总条数：传 2*N 时实测只返回一只股票，
     其余股票昨收变 None、涨跌幅显示 '--'"""

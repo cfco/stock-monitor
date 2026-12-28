@@ -1,4 +1,4 @@
-# Stock Monitor 桌面悬浮窗 v5.5.1
+# Stock Monitor 桌面悬浮窗 v5.5.2
 
 Windows 11 桌面 **A 股 + 美股** 监控悬浮窗：无边框、置顶、半透明、可拖拽。目标价 + 单日涨跌幅双预警，鼠标悬停显示 K 线图。
 
@@ -21,6 +21,7 @@ Windows 11 桌面 **A 股 + 美股** 监控悬浮窗：无边框、置顶、半�
   - 现价口径：**最近成交价优先**；盘前盘后买卖价差过宽（>1%）时不取中值，回退最近收盘价，避免挂单噪声显示成假涨跌（夜盘实测 p99 价差 <0.3%，沿用同一阈值）
   - 历史 K 线与休市兜底走 **REST**（休市显示最近收盘价，按股票独立 60s TTL 节流省配额；失败/缺失退避，旧缓存明确标记为非实时）
   - K 线周期与 A 股一致可切换：分时 / 日K / 周K（时间统一显示北京时间）
+  - **日K按完整交易日合成**：美股交易日从前一晚 20:00 夜盘开始、到当日 20:00 盘后结束；日K 把 IEX 日盘（04:00-20:00）与 BOATS 夜盘（20:00-04:00）两根合成一根，开盘取夜盘、收盘取日盘、高低取极值、成交量相加。夜盘期间当天那根 bar 就已出现，不再等 04:00
   - Windows 凭证经 DPAPI 加密存本地（`secret_store.py`，勾选「启用美股」时弹窗录入）；Linux/macOS 拒绝持久化凭证，需使用 Windows
 - **双预警系统**：
   - 目标价预警（跌破/涨破/双向）
@@ -218,7 +219,7 @@ Windows 下也可以双击 `run.vbs`（无 cmd 黑框）或 `run.bat`。`run.bat
 | 实时行情（日盘） | WebSocket | `wss://stream.data.alpaca.markets/v2/iex`（路径必须小写） | 订阅 trades + quotes，含盘前盘后，断线 5→60s 指数退避重连；04:00-20:00 连接 |
 | 实时行情（夜盘） | WebSocket | `wss://stream.data.alpaca.markets/v1beta1/overnight` | Blue Ocean 指示性报价，免费档实测可认证；只订 quotes（trades 延迟 15 分钟），断线与日盘同一套退避逻辑 |
 | 夜盘兜底 | REST | `/v2/stocks/quotes/latest?feed=overnight` | 流缓存缺失/过期时按 60s TTL 拉取；20:00-21:00 同样有报价与成交 |
-| 历史 K 线 | REST | `data.alpaca.markets/v2/stocks/{symbol}/bars` | 日盘 feed=iex；夜盘分时 feed=boats（延迟 15 分钟），时间转北京时间 |
+| 历史 K 线 | REST | `data.alpaca.markets/v2/stocks/{symbol}/bars` | 分时：日盘 feed=iex、夜盘 feed=boats（延迟 15 分钟）；日K：iex + boats 两根按交易日合并（20:00→20:00）；时间转北京时间 |
 | 休市兜底 | REST | `/v2/stocks/bars`（日K）+ `/v2/stocks/quotes/latest` | 休市显示最近收盘价 + 涨跌幅，按股票独立 60s TTL；失败/缺失退避，旧价标记 stale |
 | 股票名称 | REST | `/v2/assets`（交易 API：paper 地址优先，实盘兜底） | 全量拉一次进程内缓存，用于设置界面自动补名称 |
 
@@ -261,8 +262,8 @@ Windows 下也可以双击 `run.vbs`（无 cmd 黑框）或 `run.bat`。`run.bat
 发正式版本：
 
 ```bash
-git tag v5.5.1
-git push github v5.5.1
+git tag v5.5.2
+git push github v5.5.2
 ```
 
 工作流见 `.github/workflows/build-exe.yml`（`test` + `meta` → `build-windows` / `build-linux`：单测不过不出包；`meta` 一次算清可见性与发布参数，两个构建 job 只读结果，避免判断逻辑在两处漂移）。打包定义只有一份 `StockMonitor.spec`，本地与 CI 都执行 `pyinstaller --noconfirm --clean StockMonitor.spec`；CI 打包前会用模板配置覆盖本机配置，产物里不会带上你的自选股。

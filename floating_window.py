@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-floating_window.py — Stock Monitor 桌面悬浮窗 v5.5.1
+floating_window.py — Stock Monitor 桌面悬浮窗 v5.5.2
 PySide6 原生 Win11 风格悬浮窗：无边框、置顶、半透明、可拖拽
 数据获取复用 price_alert.py（A股）+ alpaca_*.py（美股 Alpaca 免费版）：
   - A股：八路免费接口轮询（腾讯×2 / 新浪 / 东方财富×2 / 华尔街见闻 / 同花顺 / 上交所官方）
@@ -97,7 +97,7 @@ from PySide6.QtWidgets import (
 # ============================================================
 # 配置
 # ============================================================
-VERSION = "5.5.1"
+VERSION = "5.5.2"
 # 源码运行：项目内 scripts/watchlist_config.json
 # 打包 exe：exe 同级的 watchlist_config.json（用户可直接编辑，重启不丢）
 CONFIG_FILE = (

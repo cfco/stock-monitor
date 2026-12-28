@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-price_alert.py — A股价格预警监控脚本 v5.5.1
+price_alert.py — A股价格预警监控脚本 v5.5.2
 用法示例:
   python price_alert.py --code sh601868 --target 2.90 --dir below
   python price_alert.py --code sz000560 --target 2.60 --dir above --interval 15
@@ -1662,7 +1662,7 @@ def check_single(code, name, target, direction, interval, log_file,
     """监控单只股票"""
     source_label = f'TDX({host or DEFAULT_TDX_HOST})' if source == 'tdx' else 'Tencent'
     print(f'========================================')
-    print(f'  PRICE ALERT MONITOR v5.5.1')
+    print(f'  PRICE ALERT MONITOR v5.5.2')
     print(f'  {name} ({code})')
     if direction == 'below':
         print(f'  Condition: price <= {target}')
@@ -1789,7 +1789,7 @@ def check_multi(config_file, source='tdx', host=None, notify='popup'):
 
     source_label = f'TDX({host or DEFAULT_TDX_HOST})' if source == 'tdx' else 'Tencent'
     print(f'========================================')
-    print(f'  MULTI-STOCK PRICE ALERT MONITOR v5.5.1')
+    print(f'  MULTI-STOCK PRICE ALERT MONITOR v5.5.2')
     print(f'  Monitoring {len(items)} stock(s)')
     print(f'  Source: {source_label} | Interval: {interval}s')
     print(f'  Started: {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
@@ -1874,7 +1874,7 @@ def main():
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
     parser = argparse.ArgumentParser(
-        description='A股价格预警监控 v5.5.1（通达信协议/腾讯接口双源）',
+        description='A股价格预警监控 v5.5.2（通达信协议/腾讯接口双源）',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
