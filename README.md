@@ -1,8 +1,8 @@
-# Stock Monitor 桌面悬浮窗 v5.5.0
+# Stock Monitor 桌面悬浮窗 v5.5.1
 
 Windows 11 桌面 **A 股 + 美股** 监控悬浮窗：无边框、置顶、半透明、可拖拽。目标价 + 单日涨跌幅双预警，鼠标悬停显示 K 线图。
 
-> **美股（Alpaca 免费版）**：夜盘实时行情走 WebSocket，历史 K 线与休市兜底走 REST，与 A 股卡片混排显示。
+> **美股（Alpaca 免费版）**：日盘实时行情走 WebSocket（IEX），夜盘（美东 20:00-04:00）走 WebSocket（`v1beta1/overnight`，实时指示性报价），REST 负责历史 K 线与兜底，与 A 股卡片混排显示。
 > 此前基于 Yahoo Finance 的美股支持已移除（接口实测不可用），现改由 Alpaca 接入。
 
 ## 功能特性
@@ -16,8 +16,9 @@ Windows 11 桌面 **A 股 + 美股** 监控悬浮窗：无边框、置顶、半�
 - **运行日志与单实例**：日志写到数据目录 `logs/stock-monitor.log`（2MB × 3 轮转，打包后无控制台也能留证）；`QLockFile` 防止重复启动导致双份托盘图标、重复请求和配置互相覆盖
 - **美股行情（Alpaca 免费版）**：
   - 与 A 股卡片**混排显示**，卡片带 `US` 市场标签，价格用 `$`，涨跌幅同为红涨绿跌
-  - 实时数据走 **WebSocket**（IEX feed，含盘前盘后），仅在美东 04:00-20:00（夜盘）保持连接
-  - 现价口径：**最近成交价优先**；盘前盘后买卖价差过宽（>1%）时不取中值，回退最近收盘价，避免挂单噪声显示成假涨跌
+  - **日盘**（美东 04:00-20:00）实时数据走 **WebSocket**（IEX feed，含盘前盘后），订阅 trades + quotes
+  - **夜盘**（美东 20:00-04:00，Blue Ocean ATS）走 **WebSocket** `v1beta1/overnight`（免费档实测可认证，quotes 实时；成交延迟 15 分钟，故不订阅）；REST `feed=overnight` 保留为兜底。分时 K 线从 20:00 起改用 `feed=boats`（延迟 15 分钟）。04:00 / 20:00 主动断开重连到对应时段的流。周一 00:00 到周五 20:00 连续有行情，空档只有周末
+  - 现价口径：**最近成交价优先**；盘前盘后买卖价差过宽（>1%）时不取中值，回退最近收盘价，避免挂单噪声显示成假涨跌（夜盘实测 p99 价差 <0.3%，沿用同一阈值）
   - 历史 K 线与休市兜底走 **REST**（休市显示最近收盘价，按股票独立 60s TTL 节流省配额；失败/缺失退避，旧缓存明确标记为非实时）
   - K 线周期与 A 股一致可切换：分时 / 日K / 周K（时间统一显示北京时间）
   - Windows 凭证经 DPAPI 加密存本地（`secret_store.py`，勾选「启用美股」时弹窗录入）；Linux/macOS 拒绝持久化凭证，需使用 Windows
@@ -214,12 +215,14 @@ Windows 下也可以双击 `run.vbs`（无 cmd 黑框）或 `run.bat`。`run.bat
 
 | 用途 | 方式 | 接口 | 说明 |
 |------|------|------|------|
-| 实时行情 | WebSocket | `wss://stream.data.alpaca.markets/v2/iex`（路径必须小写） | 订阅 trades + quotes，含盘前盘后，断线 5→60s 指数退避重连 |
-| 历史 K 线 | REST | `data.alpaca.markets/v2/stocks/{symbol}/bars` | 分时/日K/周K，feed=iex，时间转北京时间 |
+| 实时行情（日盘） | WebSocket | `wss://stream.data.alpaca.markets/v2/iex`（路径必须小写） | 订阅 trades + quotes，含盘前盘后，断线 5→60s 指数退避重连；04:00-20:00 连接 |
+| 实时行情（夜盘） | WebSocket | `wss://stream.data.alpaca.markets/v1beta1/overnight` | Blue Ocean 指示性报价，免费档实测可认证；只订 quotes（trades 延迟 15 分钟），断线与日盘同一套退避逻辑 |
+| 夜盘兜底 | REST | `/v2/stocks/quotes/latest?feed=overnight` | 流缓存缺失/过期时按 60s TTL 拉取；20:00-21:00 同样有报价与成交 |
+| 历史 K 线 | REST | `data.alpaca.markets/v2/stocks/{symbol}/bars` | 日盘 feed=iex；夜盘分时 feed=boats（延迟 15 分钟），时间转北京时间 |
 | 休市兜底 | REST | `/v2/stocks/bars`（日K）+ `/v2/stocks/quotes/latest` | 休市显示最近收盘价 + 涨跌幅，按股票独立 60s TTL；失败/缺失退避，旧价标记 stale |
 | 股票名称 | REST | `/v2/assets`（交易 API：paper 地址优先，实盘兜底） | 全量拉一次进程内缓存，用于设置界面自动补名称 |
 
-免费版约束（代码已内置适配）：实时仅 IEX feed（SIP 需付费）；REST 限流 200 次/分钟，本地限流器按 180/分钟控制；**美股数据统一走本地代理 `127.0.0.1:7890`**（直连访问不到 Alpaca，REST 与 WebSocket 都走该代理）；仅在美东 04:00-20:00（北京时间约 16:00/17:00-次日 08:00/09:00 夜盘时段）保持 WebSocket 连接。
+免费版约束（代码已内置适配）：日盘实时仅 IEX feed（SIP 需付费），夜盘走 `v1beta1/overnight` 流与 `feed=overnight` / `feed=boats` REST（实测免费档可用，trades 延迟 15 分钟）；REST 限流 200 次/分钟，本地限流器按 180/分钟控制；**美股数据统一走本地代理 `127.0.0.1:7890`**（直连访问不到 Alpaca，REST 与 WebSocket 都走该代理）；WebSocket 在日盘与夜盘各连一条对应时段的流，04:00 / 20:00 主动换流。
 
 ## 免费接口实测清单（2026-09-22）
 
@@ -258,8 +261,8 @@ Windows 下也可以双击 `run.vbs`（无 cmd 黑框）或 `run.bat`。`run.bat
 发正式版本：
 
 ```bash
-git tag v5.5.0
-git push github v5.5.0
+git tag v5.5.1
+git push github v5.5.1
 ```
 
 工作流见 `.github/workflows/build-exe.yml`（`test` + `meta` → `build-windows` / `build-linux`：单测不过不出包；`meta` 一次算清可见性与发布参数，两个构建 job 只读结果，避免判断逻辑在两处漂移）。打包定义只有一份 `StockMonitor.spec`，本地与 CI 都执行 `pyinstaller --noconfirm --clean StockMonitor.spec`；CI 打包前会用模板配置覆盖本机配置，产物里不会带上你的自选股。

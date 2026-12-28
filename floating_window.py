@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-floating_window.py — Stock Monitor 桌面悬浮窗 v5.5.0
+floating_window.py — Stock Monitor 桌面悬浮窗 v5.5.1
 PySide6 原生 Win11 风格悬浮窗：无边框、置顶、半透明、可拖拽
 数据获取复用 price_alert.py（A股）+ alpaca_*.py（美股 Alpaca 免费版）：
   - A股：八路免费接口轮询（腾讯×2 / 新浪 / 东方财富×2 / 华尔街见闻 / 同花顺 / 上交所官方）
-  - 美股：实时=WebSocket 推送（alpaca_stream），历史K线/休市兜底=REST（alpaca_history）
+  - 美股：日盘实时=WebSocket（IEX），夜盘实时=WebSocket（v1beta1/overnight），
+          REST 负责历史K线、夜盘兜底与休市价格（alpaca_history）
 紧凑版：1/3 宽度，支持目标价 + 单日涨跌% 双预警
 """
 
@@ -96,7 +97,7 @@ from PySide6.QtWidgets import (
 # ============================================================
 # 配置
 # ============================================================
-VERSION = "5.5.0"
+VERSION = "5.5.1"
 # 源码运行：项目内 scripts/watchlist_config.json
 # 打包 exe：exe 同级的 watchlist_config.json（用户可直接编辑，重启不丢）
 CONFIG_FILE = (
@@ -821,8 +822,8 @@ class QuoteWorker(QThread):
                 else:
                     self._kline_fetching = False
 
-            # 美股1分钟K线异步预取（Alpaca 数据窗口 ET 04:00-20:00 内每 30s 刷新；
-            # 休市时数据不变，不重复拉取，悬浮图直接用既有缓存）
+            # 美股1分钟K线异步预取（Alpaca 数据窗口 ET 04:00-20:00 + 夜盘 20:00-04:00
+            # 内每 30s 刷新；休市时数据不变，不重复拉取，悬浮图直接用既有缓存）
             if us_codes and not self._us_kline_fetching \
                     and (is_first_loop or alpaca_history.in_us_data_window()):
                 codes_to_fetch = []

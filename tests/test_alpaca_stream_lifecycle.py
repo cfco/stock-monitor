@@ -67,11 +67,11 @@ def test_backoff_actually_grows_when_connection_never_authenticates(clean):
     th._stop_event.wait = lambda timeout=None: waits.append(timeout)
     th._get_symbols = lambda: ['AAPL']
     clean.setattr(H, 'has_credentials', lambda: True)
-    clean.setattr(H, 'in_us_data_window', lambda *a: True)
+    clean.setattr(H, 'in_us_day_window', lambda *a: True)
 
     calls = []
 
-    def fake_run_once(symbols):
+    def fake_run_once(symbols, url=None):
         calls.append(1)
         if len(calls) >= 4:
             th._stop_event.set()
@@ -89,11 +89,11 @@ def test_backoff_resets_after_a_good_session(clean):
     th._stop_event.wait = lambda timeout=None: waits.append(timeout)
     th._get_symbols = lambda: ['AAPL']
     clean.setattr(H, 'has_credentials', lambda: True)
-    clean.setattr(H, 'in_us_data_window', lambda *a: True)
+    clean.setattr(H, 'in_us_day_window', lambda *a: True)
 
     calls = []
 
-    def fake_run_once(symbols):
+    def fake_run_once(symbols, url=None):
         calls.append(1)
         if len(calls) >= 3:
             th._stop_event.set()
@@ -423,3 +423,44 @@ def test_handoff_start_is_atomic_with_newer_ensure_started(clean):
     assert S._pending_symbols == ['MSFT']
     assert S._thread._get_symbols() == ['MSFT']
     assert len(created) == 2
+
+
+def test_stream_url_switches_between_day_and_overnight():
+    """日盘与夜盘是两条不同的流地址，分界点必须切换；周末空档不连"""
+    day = datetime.datetime(2026, 12, 21, 10, 0, tzinfo=H.TZ_ET)
+    night = datetime.datetime(2026, 12, 21, 22, 0, tzinfo=H.TZ_ET)
+    weekend = datetime.datetime(2026, 12, 19, 12, 0, tzinfo=H.TZ_ET)
+
+    assert S._stream_url(day) == S.STREAM_URL
+    assert S._stream_url(night) == S.STREAM_URL_OVERNIGHT
+    assert S._stream_url(weekend) is None
+
+
+def test_overnight_subscription_skips_delayed_trades(clean):
+    """夜盘流的成交延迟 15 分钟，订进来只会把缓存价拖旧，只订 quotes"""
+    clean.setattr(S, '_request_prev_close', lambda symbols: None)
+    th = S._AlpacaStreamThread()
+    th.set_symbols(['AAPL'])
+    app = _FakeApp(S.STREAM_URL_OVERNIGHT)
+    th._ws = app
+
+    th._ws_url = S.STREAM_URL_OVERNIGHT
+    th._send_subscribe()
+    payload = json.loads(app.sent[-1])
+    assert payload['quotes'] == ['AAPL'] and 'trades' not in payload
+
+    th._ws_url = S.STREAM_URL
+    th._send_subscribe()
+    payload = json.loads(app.sent[-1])
+    assert payload['trades'] == ['AAPL']
+
+
+def test_ws_message_symbol_field_is_capital_s(clean):
+    """Alpaca 推送的代码字段是 S；读成 sym 会让所有实时推送被静默丢弃"""
+    clean.setattr(S, '_request_prev_close', lambda symbols: None)
+    H._set_prev_close('ZTEST', 100.0)
+    th = S._AlpacaStreamThread()
+    th._handle_item({'T': 'q', 'S': 'ZTEST', 'bp': 101.0, 'ap': 101.2,
+                     't': '2026-12-28T01:30:00Z'})
+    quote = S._read_quote('ZTEST')
+    assert quote is not None and quote['price'] == 101.1

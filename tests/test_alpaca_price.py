@@ -47,11 +47,11 @@ def test_bad_payloads_do_not_raise():
 def test_ws_wide_spread_quote_does_not_touch_cache():
     th = S._AlpacaStreamThread()
     H._set_prev_close('ZTEST', 347.10)
-    th._handle_item({'T': 'q', 'sym': 'ZTEST', 'bp': 325.91, 'ap': 360.46,
+    th._handle_item({'T': 'q', 'S': 'ZTEST', 'bp': 325.91, 'ap': 360.46,
                      't': '2026-10-29T09:28:00Z'})
     assert S._read_quote('ZTEST') is None            # 宽价差报价被丢弃
 
-    th._handle_item({'T': 't', 'sym': 'ZTEST', 'p': 346.50,
+    th._handle_item({'T': 't', 'S': 'ZTEST', 'p': 346.50,
                      't': '2026-10-29T09:28:01Z'})
     assert S._read_quote('ZTEST')['price'] == 346.5  # 成交价照常写入
 
@@ -67,6 +67,85 @@ def test_same_day_filter_drops_previous_session_bars():
     kept = H._same_day_bars(rows)
     assert len(kept) == 2
     assert all(r['t'].startswith('2026-10-27') for r in kept)
+
+
+def test_overnight_session_bars_span_midnight():
+    """夜盘 20:00-04:00 跨零点：会话归属按交易日算，不能被 0 点切成两段"""
+    rows = [
+        {'t': '2026-12-22T07:00:00Z', 'c': 1},    # 周二 02:00 ET（夜盘）
+        {'t': '2026-12-22T04:30:00Z', 'c': 1},    # 周一 23:30 ET（夜盘）
+        {'t': '2026-12-22T03:00:00Z', 'c': 1},    # 周一 22:00 ET（夜盘）
+        {'t': '2026-12-22T01:30:00Z', 'c': 1},    # 周一 20:30 ET（夜盘首小时）
+        {'t': '2026-12-19T04:00:00Z', 'c': 1},    # 周五 23:00 ET，上一交易日的夜盘
+    ]
+    assert len(H._same_day_bars(rows)) == 1        # 自然日口径只剩零点后的那根
+    assert len(H._same_day_bars(rows, session_aware=True)) == 4
+
+
+def test_us_data_window_covers_24_hours():
+    """数据窗口 = 日盘 04:00-20:00 + 夜盘 20:00-04:00：周一 00:00 到周五 20:00 连续
+    夜盘 20:00 起 Blue Ocean 既有指示性报价也有成交（实测 12-27 20:01 已有成交）"""
+    def at(month, day, hour, minute=0):
+        return datetime.datetime(2026, month, day, hour, minute, tzinfo=H.TZ_ET)
+
+    assert H.in_us_data_window(at(12, 21, 12)) is True          # 周一盘中
+    assert H.in_us_data_window(at(12, 21, 20, 30)) is True      # Blue Ocean 已有指示性报价
+    assert H.in_us_overnight(at(12, 21, 20, 30)) is True
+    assert H.in_us_overnight_trading(at(12, 21, 20, 30)) is True    # 20:00 起就有成交
+    assert H.in_us_data_window(at(12, 21, 21, 30)) is True      # 周一夜盘成交时段
+    assert H.in_us_overnight_trading(at(12, 21, 21, 30)) is True
+    assert H.in_us_data_window(at(12, 22, 3)) is True           # 周二凌晨（同一夜）
+    assert H.in_us_overnight_trading(at(12, 22, 3)) is True
+    assert H.in_us_data_window(at(12, 22, 4)) is True           # 盘前已开始
+    assert H.in_us_overnight(at(12, 22, 4)) is False
+    assert H.in_us_data_window(at(12, 20, 12)) is False         # 周日白天无行情
+    assert H.in_us_data_window(at(12, 20, 20, 30)) is True      # 周日 20:00 开始有报价
+    assert H.in_us_data_window(at(12, 18, 20, 30)) is False     # 周五晚间无夜盘
+    assert H.in_us_data_window(at(12, 19, 12)) is False         # 周六整日无行情
+
+
+def test_seconds_to_next_boundary_hits_04_and_20():
+    """WebSocket 靠它在 04:00/20:00 换流；边界算错会整段行情空转"""
+    def at(day, hour, minute=0):
+        return datetime.datetime(2026, 12, day, hour, minute, tzinfo=H.TZ_ET)
+
+    assert H.seconds_to_next_session_boundary(at(21, 3, 30)) == 1800    # → 04:00
+    assert H.seconds_to_next_session_boundary(at(21, 19, 59)) == 60     # → 20:00
+    assert H.seconds_to_next_session_boundary(at(21, 20, 0)) == 8 * 3600  # → 次日 04:00
+
+
+def test_overnight_change_pct_uses_last_close():
+    """夜盘归属下一交易日，涨跌幅基准应是最近一次收盘，而不是再前一日"""
+    now_et = datetime.datetime(2026, 12, 21, 22, 0, tzinfo=H.TZ_ET)   # 周一夜盘
+    bars = [{'t': '2026-12-21T20:59:00Z', 'c': 342.01},               # 周一收盘
+            {'t': '2026-12-18T20:59:00Z', 'c': 337.76}]               # 上周五收盘
+    prev, latest = H._resolve_prev_close(bars, now_et=now_et)
+    assert prev == 342.01 and latest == 342.01
+
+    day_et = datetime.datetime(2026, 12, 21, 12, 0, tzinfo=H.TZ_ET)   # 周一盘中仍对上周五
+    prev, _ = H._resolve_prev_close(bars, now_et=day_et)
+    assert prev == 337.76
+
+
+def test_quote_feed_switches_at_overnight():
+    assert H._quote_feed(datetime.datetime(2026, 12, 21, 22, 0, tzinfo=H.TZ_ET)) == H.FEED_OVERNIGHT
+    assert H._quote_feed(datetime.datetime(2026, 12, 21, 20, 30, tzinfo=H.TZ_ET)) == H.FEED_OVERNIGHT
+    assert H._quote_feed(datetime.datetime(2026, 12, 21, 12, 0, tzinfo=H.TZ_ET)) == H.FEED
+
+
+def test_daily_bars_limit_is_total_not_per_symbol(monkeypatch):
+    """Alpaca 批量日K的 limit 是整次请求的总条数：传 2*N 时实测只返回一只股票，
+    其余股票昨收变 None、涨跌幅显示 '--'"""
+    captured = {}
+
+    def fake_http_get(path, params=None, **kwargs):
+        captured.update(params or {})
+        return {'bars': {'AAPL': [{'c': 1.0}], 'TSLA': [{'c': 2.0}]}}
+
+    monkeypatch.setattr(H, '_http_get', fake_http_get)
+    bars, failed = H._fetch_daily_bars(['AAPL', 'TSLA'])
+    assert captured['limit'] == 1000
+    assert set(bars) == {'AAPL', 'TSLA'} and not failed
 
 
 def test_bad_bar_does_not_take_down_the_whole_batch():

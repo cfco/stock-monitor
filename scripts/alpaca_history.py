@@ -9,9 +9,14 @@ alpaca_history.py — Alpaca 美股历史数据（REST API，免费版 IEX 口�
 免费版（Basic plan）关键约束，代码据此设计：
   - 实时/历史数据口径统一用 feed=iex（免费版仅 IEX 交易所数据免费且实时，
     SIP 全市场实时需付费；请求带 feed=sip 会 403）
+  - 夜盘（ET 20:00-04:00，23/5 交易时段）：行情由 Blue Ocean ATS 提供，
+    免费版可用 feed=overnight 取实时指示性报价、feed=boats 取历史 K 线
+    （延迟 15 分钟），日盘仍用 IEX。实时推送由 alpaca_stream 连
+    wss://stream.data.alpaca.markets/v1beta1/overnight
   - REST 限流 200 次/分钟，本模块自带本地限流器（上限 180，留余量）
   - 代理：美股数据统一走本地代理 127.0.0.1:7890（直连访问不到 Alpaca，用户指定）
-  - 盘前盘后：latest quote / bars 在 ET 04:00-20:00 有数据，本模块统一覆盖
+  - 数据窗口：日盘 ET 04:00-20:00 + 夜盘 ET 20:00-04:00（周一 00:00 到周五
+    20:00 连续有行情）；实测 20:00 起既有指示性报价也有成交
 
 返回格式与 A 股接口对齐（复用悬浮图渲染）：
   K 线 = [{'time','open','high','low','close','volume'}, ...] 升序
@@ -35,7 +40,9 @@ from zoneinfo import ZoneInfo
 DATA_API = 'https://data.alpaca.markets/v2'          # 行情数据 API（K线/报价/快照）
 TRADING_API = 'https://paper-api.alpaca.markets/v2'  # 交易 API（免费版默认 paper 账户，assets 名称在这）
 LIVE_API = 'https://api.alpaca.markets/v2'           # 交易 API 实盘地址（paper key 打这里会 401，兜底用）
-FEED = 'iex'                    # 免费版唯一可用的实时口径
+FEED = 'iex'                    # 日盘（ET 04:00-20:00）实时/历史口径
+FEED_OVERNIGHT = 'overnight'    # 夜盘（ET 20:00-04:00）实时指示性报价（免费版可用）
+FEED_BOATS = 'boats'            # 夜盘历史 K 线（Blue Ocean ATS，延迟 15 分钟）
 MAX_REQ_PER_MIN = 180           # 官方 200/分钟，留 20 次余量避免 429
 SNAPSHOT_TTL = 60               # 快照缓存有效期（秒）：休市时价格不变，不必每轮请求
 SNAPSHOT_RETRY_BACKOFF = 60     # 单只股票缺失/请求失败后的重试间隔
@@ -94,20 +101,79 @@ def _headers():
 
 
 # ============================================================
-# 交易时段判断（含盘前盘后，选项5：包含 extended hours）
+# 交易时段判断（日盘 04:00-20:00 + 夜盘 20:00-04:00 = 连续 24 小时）
 # ============================================================
-def in_us_data_window(now=None):
-    """是否处于 Alpaca 有数据的时段：ET 周一至五 04:00-20:00
+def in_us_day_window(now=None):
+    """是否处于日盘数据窗口：ET 周一至五 04:00-20:00
 
-    ET 04:00-09:30 盘前、09:30-16:00 正式盘、16:00-20:00 盘后。
-    北京时间对应约 17:00/18:00 - 次日 08:00/09:00（覆盖夜盘关注时段）。
-    节假日 Alpaca 流基本无数据，连接本身无害，不单独判节假日。
+    ET 04:00-09:30 盘前、09:30-16:00 正式盘、16:00-20:00 盘后，
+    这三段 IEX feed 都有数据。
     """
     now = now or datetime.datetime.now(TZ_ET)
-    if now.weekday() >= 5:                      # 周六/周日无数据
+    if now.weekday() >= 5:                      # 周六/周日无日盘
         return False
     minutes = now.hour * 60 + now.minute
     return 4 * 60 <= minutes < 20 * 60
+
+
+def in_us_overnight(now=None):
+    """是否处于夜盘报价时段：ET 20:00-04:00（Blue Ocean ATS）
+
+    实测 Blue Ocean 从 20:00 起就有连续更新的指示性报价与成交，因此报价口径
+    从 20:00 起算；周日 20:00 开、周五 04:00 收，周五晚间与周六无夜盘。
+    """
+    now = now or datetime.datetime.now(TZ_ET)
+    weekday = now.weekday()
+    minutes = now.hour * 60 + now.minute
+    if weekday == 5:                            # 周六整日无夜盘
+        return False
+    if weekday == 6:                            # 周日 20:00 开始有报价
+        return minutes >= 20 * 60
+    if weekday == 4 and minutes >= 20 * 60:     # 周五晚间无夜盘
+        return False
+    return minutes >= 20 * 60 or minutes < 4 * 60
+
+
+def in_us_overnight_trading(now=None):
+    """是否处于夜盘成交时段：ET 20:00-04:00
+
+    实测（ET 12-27 20:01）20:00 起 BOATS 就有成交，分钟K 也随 15 分钟延迟
+    陆续产出，因此分时K线从 20:00 起就走 feed=boats，不再等 21:00 —— 否则
+    开盘首小时的分时图会缺一段。
+    """
+    return in_us_overnight(now)
+
+
+def seconds_to_next_session_boundary(now=None):
+    """距下一个交易时段分界（ET 04:00 / 20:00）还有多少秒
+
+    WebSocket 用它在分界点主动断开重连：日盘流（IEX）与夜盘流（overnight）
+    是两条不同的地址，不能一条连接跨时段硬撑。
+    """
+    now = now or datetime.datetime.now(TZ_ET)
+    for day_offset in range(3):
+        day = (now + datetime.timedelta(days=day_offset)).date()
+        for hour in (4, 20):
+            boundary = datetime.datetime.combine(
+                day, datetime.time(hour, 0), tzinfo=TZ_ET)
+            if boundary > now:
+                return max(1.0, (boundary - now).total_seconds())
+    return 3600.0
+
+
+def in_us_data_window(now=None):
+    """是否处于美股有行情的时段：日盘 04:00-20:00 + 夜盘 20:00-04:00
+
+    即周一 00:00 到周五 20:00 连续不断（唯一空档是周五 20:00 至周日 20:00），
+    节假日 Alpaca 流基本无数据，连接本身无害，不单独判节假日。
+    """
+    now = now or datetime.datetime.now(TZ_ET)
+    return in_us_day_window(now) or in_us_overnight(now)
+
+
+def _quote_feed(now=None):
+    """当前时段该用的报价 feed：夜盘走 overnight（Blue Ocean 指示性报价），日盘走 IEX"""
+    return FEED_OVERNIGHT if in_us_overnight(now) else FEED
 
 
 # ============================================================
@@ -208,15 +274,32 @@ def _parse_iso(ts):
         return None
 
 
-def _same_day_bars(rows_desc):
-    """按「最新一根所在的 ET 交易日」过滤降序 bar 列表（时间戳坏的直接跳过）"""
+def _session_date(t_et):
+    """bar → 所属美股交易日
+
+    夜盘 20:00 之后的成交归属下一交易日（Alpaca 的 trade date 口径：
+    20:00-23:59 记 T+1，00:00-04:00 记当日），这样「周一 20:00 → 周二 04:00」
+    能连续归到同一个交易日，分时图不会被零点切成两段。
+    """
+    if t_et.hour >= 20:
+        return t_et.date() + datetime.timedelta(days=1)
+    return t_et.date()
+
+
+def _same_day_bars(rows_desc, session_aware=False):
+    """按「最新一根所在的 ET 交易日」过滤降序 bar 列表（时间戳坏的直接跳过）
+
+    session_aware=True 时按夜盘口径归日（见 _session_date），夜盘跨零点不分段；
+    日盘 IEX 数据本来没有夜盘 bar，沿用自然日即可。
+    """
     kept = []
     day = None
     for bar in rows_desc:
         t = _parse_iso(bar.get('t')) if isinstance(bar, dict) else None
         if t is None:
             continue
-        et_day = t.astimezone(TZ_ET).date()
+        t_et = t.astimezone(TZ_ET)
+        et_day = _session_date(t_et) if session_aware else t_et.date()
         if day is None:
             day = et_day
         if et_day != day:
@@ -239,7 +322,8 @@ def _resolve_prev_close(bars_desc, now_et=None):
     """从按时间降序排列的日K里解析「涨跌幅基准价」
 
     口径约定（与 A 股 yest_close 对齐）：
-      - 最新日K是今天（b0.t 为 ET 今天）→ 今天已在交易，基准=昨天收盘（b1.c）
+      - 夜盘内：基准=最近一次日K收盘（夜盘归属下一交易日，涨跌幅对的是昨收）
+      - 最新日K是今天（日盘内）→ 今天已在交易，基准=昨天收盘（b1.c）
       - 最新日K不是今天（今天还没有 bar）：
           * 当前处于今天的数据窗口（盘前/白天刚开）→ 基准=最新日K收盘（b0.c，即昨收）
           * 窗口外（周末/深夜）→ 显示最近交易日的当日涨跌，基准=b1.c
@@ -254,7 +338,9 @@ def _resolve_prev_close(bars_desc, now_et=None):
     latest_close = _close_of(b0)
     prev_bar_close = _close_of(bars_desc[1]) if len(bars_desc) > 1 else None
 
-    if b0_is_today:
+    if in_us_overnight(now_et):
+        prev = latest_close                      # 夜盘：对比最近一次收盘，而不是再前一日
+    elif b0_is_today:
         prev = prev_bar_close
     elif in_us_data_window(now_et):
         prev = latest_close                      # 盘前：报价对昨收
@@ -275,7 +361,10 @@ def _fetch_daily_bars(codes):
         data = _http_get('/stocks/bars', {
             'symbols': ','.join(chunk),
             'timeframe': '1Day',
-            'limit': 2 * len(chunk),          # 每股最多取 2 根（算昨收够用）
+            # 注意：limit 是「整次请求的 bar 总数」，不是每股条数 —— 传 2*N 时
+            # 实测只返回其中一只股票（其余股票一根都没有，昨收直接变 None）。
+            # 取 1000（接口上限）覆盖小自选列表的 40 天日K绰绰有余
+            'limit': 1000,
             'sort': 'desc',
             'feed': FEED,
             'adjustment': 'raw',
@@ -292,14 +381,18 @@ def _fetch_daily_bars(codes):
 
 
 def _fetch_latest_quotes(codes):
-    """批量拉最新报价（含盘前盘后），返回 ({symbol: quote_dict}, 请求失败的 symbol 集)"""
+    """批量拉最新报价（含盘前盘后与夜盘），返回 ({symbol: quote_dict}, 请求失败的 symbol 集)
+
+    夜盘用 feed=overnight（Blue Ocean 指示性报价，免费版可用），日盘用 IEX。
+    """
     out = {}
     failed = set()
+    feed = _quote_feed()
     for i in range(0, len(codes), SYMBOLS_PER_BATCH):
         chunk = codes[i:i + SYMBOLS_PER_BATCH]
         data = _http_get('/stocks/quotes/latest', {
             'symbols': ','.join(chunk),
-            'feed': FEED,
+            'feed': feed,
         })
         q_map = (data or {}).get('quotes')
         if data is None:
@@ -573,7 +666,9 @@ def get_kline(code, period='1min', count=60):
     """获取美股历史 K 线（多周期），返回与 A 股一致的格式
 
     period: '1min' | 'daily' | 'weekly' → Alpaca 1Min / 1Day / 1Week
-    数据源：Alpaca bars REST（feed=iex），desc 取最近 count 根后反转为升序
+    数据源：Alpaca bars REST，desc 取最近 count 根后反转为升序。
+    日盘用 feed=iex；夜盘分时改用 feed=boats（Blue Ocean，延迟 15 分钟），
+    否则夜盘时段 IEX 没有成交，分时图会是一片空白。
     时间统一转北京时间展示（与 A 股卡片的本地时间口径一致）。
     """
     if not has_credentials():
@@ -583,6 +678,8 @@ def get_kline(code, period='1min', count=60):
     if not timeframe:
         return []
 
+    overnight = in_us_overnight_trading()
+    feed = FEED_BOATS if (period == '1min' and overnight) else FEED
     # 必须显式传 start：实测缺省 start 时 Alpaca bars 返回 null（空），K线会全空。
     # 按周期给回溯窗口（自然日），保证覆盖 count 根 + 长假/停牌余量
     start_days = {'1Min': 5, '1Day': 400, '1Week': 1500}[timeframe]
@@ -592,7 +689,7 @@ def get_kline(code, period='1min', count=60):
         'timeframe': timeframe,
         'limit': min(count, 1000),
         'sort': 'desc',
-        'feed': FEED,
+        'feed': feed,
         'adjustment': 'raw',
         'start': start,                         # 实测缺省 start 会返回空，必须给
     })
@@ -603,7 +700,7 @@ def get_kline(code, period='1min', count=60):
     if period == '1min':
         # 只保留最新一根所在的交易日：盘前今日不足 count 根时，desc 取数会把上一
         # 交易日的 bar 补进来，而标签只有 HH:MM → 图上出现两根同一时刻分属两天
-        rows = _same_day_bars(rows)
+        rows = _same_day_bars(rows, session_aware=overnight)
         if not rows:
             return []
 

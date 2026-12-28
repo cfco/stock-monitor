@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """
-alpaca_stream.py — Alpaca 美股实时行情（WebSocket，免费版 IEX 口径）
+alpaca_stream.py — Alpaca 美股实时行情（WebSocket，免费版可用口径）
 
 分工约定（整个美股方案统一遵循「实时=WS、历史=REST」）：
-  - 实时推送：本文件后台线程连 wss://stream.data.alpaca.markets/v2/iex，
-    订阅监控股票的 trades（成交）+ quotes（报价，覆盖盘前盘后），维护内存缓存
+  - 实时推送：本文件后台线程按交易时段连两条不同的流：
+      日盘（ET 04:00-20:00）→ wss://stream.data.alpaca.markets/v2/iex
+      夜盘（ET 20:00-04:00）→ wss://stream.data.alpaca.markets/v1beta1/overnight
+    夜盘流实测免费档可认证，quotes 是实时的（trades 延迟 15 分钟，故不订）
   - 历史/兜底：调 alpaca_history.py（REST），凭证也统一由它保管
 
 运行策略：
-  - 仅在 Alpaca 数据窗口（ET 周一至五 04:00-20:00，含盘前盘后）保持连接，
+  - 仅在 Alpaca 数据窗口（日盘 04:00-20:00 + 夜盘 20:00-04:00）保持连接，
     其余时段断线省资源 —— 此时行情由 REST 兜底显示最近收盘价
+  - 04:00 / 20:00 分界点主动断开重连（两条流地址不同，不能跨时段硬撑）
   - 断线自动重连：5s 起步指数退避，封顶 60s
   - 读缓存（get_quotes_batch）永远不阻塞：stream 有数据用 stream，
     没有的代码回退 REST（REST 自带 60s TTL 节流，休市不浪费配额）
@@ -25,7 +28,8 @@ import websocket  # websocket-client 库
 
 import alpaca_history
 
-STREAM_URL = 'wss://stream.data.alpaca.markets/v2/iex'   # 免费版 IEX 流（路径必须小写，大写 /v2/IEX 实测 404）
+STREAM_URL = 'wss://stream.data.alpaca.markets/v2/iex'   # 日盘 IEX 流（路径必须小写，大写 /v2/IEX 实测 404）
+STREAM_URL_OVERNIGHT = 'wss://stream.data.alpaca.markets/v1beta1/overnight'   # 夜盘流（免费档实测可认证）
 STREAM_STALE = 300          # stream 缓存超过 5 分钟视为过期，改走 REST
 RETRY_BASE = 5              # 重连退避起步秒数
 RETRY_MAX = 60              # 重连退避封顶秒数
@@ -167,6 +171,18 @@ def _build_quote(symbol, price, quote_ts=None):
 # ============================================================
 # WebSocket 工作线程
 # ============================================================
+def _stream_url(now=None):
+    """当前时段该连的流地址；不在数据窗口返回 None
+
+    日盘走 IEX（含盘前盘后），夜盘走 overnight（Blue Ocean 指示性报价）。
+    """
+    if alpaca_history.in_us_day_window(now):
+        return STREAM_URL
+    if alpaca_history.in_us_overnight(now):
+        return STREAM_URL_OVERNIGHT
+    return None
+
+
 def _credential_snapshot():
     with alpaca_history._creds_lock:
         creds = alpaca_history._creds
@@ -190,6 +206,8 @@ class _AlpacaStreamThread(threading.Thread):
         self._symbols = []
         self._symbols_lock = threading.Lock()
         self._ws = None
+        self._ws_url = None           # 当前连接用的流地址（决定订阅通道）
+        self._boundary_timer = None   # 04:00/20:00 主动断开用的定时器
         self._authed = False          # 本次连接是否已完成认证（决定何时发订阅）
         self._session_error = False   # 认证后异常断线不能重置退避
         self._credentials = _credential_snapshot()
@@ -232,15 +250,15 @@ class _AlpacaStreamThread(threading.Thread):
         backoff = RETRY_BASE
         while not self._stop_event.is_set():
             symbols = self._get_symbols()
-            # 无凭证/无订阅/不在数据窗口 → 休眠等待（此时行情走 REST 兜底）
-            if not symbols or not alpaca_history.has_credentials() \
-                    or not alpaca_history.in_us_data_window():
+            url = _stream_url()
+            # 无凭证/无订阅/不在数据窗口（含周末空档）→ 休眠等待
+            if not symbols or not alpaca_history.has_credentials() or url is None:
                 self._stop_event.wait(POLL_INTERVAL)      # 可被 stop() 立刻打断
                 continue
 
             authed = False
             try:
-                authed = self._run_once(symbols)
+                authed = self._run_once(symbols, url)
             except Exception as e:
                 print(f'[Alpaca WS] 连接异常: {e}')
             # run_forever 会把连接/认证失败吞成正常返回（websocket-client 实测），
@@ -252,11 +270,11 @@ class _AlpacaStreamThread(threading.Thread):
             if self._stop_event.is_set():
                 break
             # 断开后：仍在数据窗口内则退避重连，否则回主循环等窗口
-            if alpaca_history.in_us_data_window() and self._get_symbols():
+            if _stream_url() is not None and self._get_symbols():
                 self._stop_event.wait(backoff)
                 backoff = min(backoff * 2, RETRY_MAX)
 
-    def _run_once(self, symbols):
+    def _run_once(self, symbols, url=None):
         """单次连接的完整生命周期（阻塞到断开）；返回本轮是否认证成功过"""
         self._authed = False
         self._session_error = False
@@ -315,8 +333,9 @@ class _AlpacaStreamThread(threading.Thread):
         try:
             if self._stop_event.is_set():
                 return False
+            self._ws_url = url or _stream_url() or STREAM_URL
             self._ws = websocket.WebSocketApp(
-                STREAM_URL,
+                self._ws_url,
                 on_open=on_open,
                 on_message=on_message,
                 on_error=on_error,
@@ -324,6 +343,12 @@ class _AlpacaStreamThread(threading.Thread):
             )
             if generation != self._generation or credentials != _credential_snapshot():
                 return False
+            # 到 04:00 / 20:00 主动断开：日盘与夜盘是两条不同的流，不能跨时段硬撑
+            self._boundary_timer = threading.Timer(
+                alpaca_history.seconds_to_next_session_boundary(),
+                _close_websocket, args=(self._ws,))
+            self._boundary_timer.daemon = True
+            self._boundary_timer.start()
             self._ws.run_forever(
                 ping_interval=20, ping_timeout=10,
                 http_proxy_host=alpaca_history.PROXY_HOST,
@@ -333,9 +358,14 @@ class _AlpacaStreamThread(threading.Thread):
             )
         finally:
             websocket.setdefaulttimeout(previous_timeout)
+            timer = self._boundary_timer
+            self._boundary_timer = None
+            if timer is not None:
+                timer.cancel()
             authed = self._authed and not self._session_error
             ws = self._ws
             self._ws = None
+            self._ws_url = None
             self._authed = False
             self._session_error = False
             if self._stop_event.is_set():
@@ -362,6 +392,9 @@ class _AlpacaStreamThread(threading.Thread):
             if code == 40110000:
                 # 认证失败：连接会被服务端断开，这里给明确提示便于排查（不打印凭证）
                 print('[Alpaca WS] 认证失败(40110000)：请在设置中检查 API Key/Secret')
+            elif code == 409:
+                # 该档位没有这条流的权限；行情自动回退 REST 快照，不影响卡片显示
+                print('[Alpaca WS] 当前数据档位不支持该流(409)，本时段回退 REST')
             else:
                 print(f'[Alpaca WS] 服务端错误 {code}: {msg}')
             return
@@ -369,10 +402,11 @@ class _AlpacaStreamThread(threading.Thread):
             return                                   # 服务端心跳
         if t == 't':                                  # 成交（trade）
             price = item.get('p')
-            self._update_prev_then_quote(item.get('sym'), price, item.get('t'))
+            # Alpaca 推送的代码字段是大写 S（不是 sym）；读错会静默退回 REST
+            self._update_prev_then_quote(item.get('S'), price, item.get('t'))
             return
         if t == 'q':                                  # 报价（quote，覆盖盘前盘后）
-            sym = item.get('sym')
+            sym = item.get('S')
             # 与 REST 同一口径：成交价优先、宽价差直接丢弃这条报价。
             # 盘前挂单噪声大，中值当现价会显示假涨跌并可能误触目标价预警
             ref = alpaca_history.get_prev_close(sym) if sym else None
@@ -395,14 +429,17 @@ class _AlpacaStreamThread(threading.Thread):
         symbols = self._get_symbols()
         if not symbols:
             return
-        # trades=最新成交价；quotes=盘前盘后连续报价（IEX 上报价更新比成交更密）
+        # 日盘：trades=最新成交价，quotes=盘前盘后连续报价（IEX 上报价比成交更密）
+        # 夜盘：只订 quotes —— overnight 流的成交延迟 15 分钟，混进实时缓存只会
+        #       把价格拖旧（写进去就超过 STREAM_STALE），纯属噪声
+        channels = {'quotes': symbols}
+        overnight = self._ws_url == STREAM_URL_OVERNIGHT
+        if not overnight:
+            channels['trades'] = symbols
         try:
-            self._ws.send(json.dumps({
-                'action': 'subscribe',
-                'trades': symbols,
-                'quotes': symbols,
-            }))
-            print(f'[Alpaca WS] 已订阅 {len(symbols)} 只美股实时行情')
+            self._ws.send(json.dumps({'action': 'subscribe', **channels}))
+            feed = '夜盘 overnight' if overnight else '日盘 IEX'
+            print(f'[Alpaca WS] 已订阅 {len(symbols)} 只美股实时行情（{feed}）')
             # 订阅成功后补一次 REST 快照：拿到昨收，涨跌幅立即可算（同样不在收流线程里做）
             _request_prev_close(symbols)
         except Exception as e:
