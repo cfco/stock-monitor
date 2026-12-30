@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-price_alert.py — A股价格预警监控脚本 v5.5.2
+price_alert.py — A股价格预警监控脚本 v5.6.0
 用法示例:
   python price_alert.py --code sh601868 --target 2.90 --dir below
   python price_alert.py --code sz000560 --target 2.60 --dir above --interval 15
@@ -10,6 +10,7 @@ price_alert.py — A股价格预警监控脚本 v5.5.2
 数据源:
   tdx       通达信协议直连（默认，~15ms延迟，郑州节点）
   tencent   腾讯行情接口（备用，~155ms延迟）
+  auto      八路免费接口轮询（腾讯×2 / 新浪 / 东财×2 / 华尔街见闻 / 同花顺 / 上交所）
 
 参数:
   --code       股票代码 (如 sh601868, sz000560)
@@ -17,7 +18,7 @@ price_alert.py — A股价格预警监控脚本 v5.5.2
   --target     目标价格 (必填)
   --dir        方向: below=跌破提醒, above=涨破提醒, both=双向提醒
   --interval   检查间隔秒数 (默认5，配合tdx源15ms延迟足够)
-  --source     数据源: tdx(默认) | tencent
+  --source     数据源: tdx(默认) | tencent | auto(八源轮询)
   --host       自定义通达信服务器 (如 182.118.8.4:7709)
   --config     JSON配置文件路径 (可同时监控多只股票)
   --log        日志文件路径 (默认 reports/price_alert_日志.txt)
@@ -25,18 +26,23 @@ price_alert.py — A股价格预警监控脚本 v5.5.2
 """
 
 import argparse
+import datetime
 import json
 import math
 import os
 import re
-import sys
-import time
-import datetime
 import subprocess
+import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
+
+try:
+    from version import VERSION
+except ImportError:                     # 直接以文件路径加载（非标准 sys.path）时兜底
+    VERSION = '5.6.0'
 
 SCRIPT_DIR = None
 
@@ -204,11 +210,14 @@ QUOTE_MAX_AGE_SECONDS = 90
 
 
 def _epoch_seconds(value):
+    """把上游时间戳归一为 Unix 秒；0/负数/毫秒/明显越界的脏值一律返回 None。"""
     value = _finite_float(value)
-    if value is None:
+    if value is None or value <= 0:
         return None
     if value > 100_000_000_000:
         value /= 1000
+    if not (0 < value < 10_000_000_000):
+        return None
     return value
 
 
@@ -243,14 +252,59 @@ def _parse_cn_quote_time(value):
 
 
 def quote_is_stale(quote, now=None, max_age=QUOTE_MAX_AGE_SECONDS):
-    """行情时间戳明显过期时为真；没有时间戳的源由调用方按市场时段判断。"""
+    """行情时间戳明显过期时为真；没有时间戳的源由调用方按市场时段判断。
+
+    时间戳字段存在但不是合法正数（负数/0/越界/非数字）视为不可信 → 按过期处理，
+    避免脏时间戳被当成「没有时间戳」绕过时效门控。
+    """
     if not isinstance(quote, dict) or quote.get('stale'):
         return True
-    timestamp = _epoch_seconds(quote.get('quote_ts'))
-    if timestamp is None:
+    raw_ts = quote.get('quote_ts')
+    if raw_ts is None:
         return False
+    timestamp = _epoch_seconds(raw_ts)
+    if timestamp is None:
+        return True
     now_ts = time.time() if now is None else now
     return now_ts - timestamp > max_age or timestamp - now_ts > 60
+
+
+DIR_LABELS = {'below': '跌破', 'above': '涨破', 'both': '双向'}
+
+
+def check_pct_alert(change_pct, target_pct, pct_dir):
+    """单日涨跌幅预警的唯一判定入口（QuoteWorker / QuoteCard / CLI 共用）。
+
+    口径约定：用户填正数 3 表示「3%」，方向由 pct_dir 决定 ——
+      below = 跌幅达到、above = 涨幅达到、both = 涨跌任一达到。
+    返回 (是否触发, 方向中文)。
+    """
+    if change_pct is None or target_pct is None:
+        return False, ''
+    abs_target = abs(target_pct)
+    if pct_dir == 'below':
+        if change_pct <= -abs_target:
+            return True, '跌'
+    elif pct_dir == 'above':
+        if change_pct >= abs_target:
+            return True, '涨'
+    elif abs(change_pct) >= abs_target:
+        return True, '涨' if change_pct >= 0 else '跌'
+    return False, ''
+
+
+def check_price_alert(price, target, direction):
+    """目标价预警的唯一判定入口（QuoteWorker / QuoteCard / CLI 共用）。
+
+    方向约定：below=跌破, above=涨破, both=双向。返回 (是否触发, 方向中文)。
+    """
+    if price is None or target is None:
+        return False, ''
+    if direction in ('below', 'both') and price <= target:
+        return True, DIR_LABELS.get('below', '跌破')
+    if direction in ('above', 'both') and price >= target:
+        return True, DIR_LABELS.get('above', '涨破')
+    return False, ''
 
 
 def is_a_share_trading_time(now=None):
@@ -281,6 +335,9 @@ SOURCE_DISABLE_DURATION = 300
 # 后台线程调用、也可能被 UI 线程（设置保存后）调用，并发下会丢计数，导致屏蔽判定失真。
 # 锁内只做内存操作，print 放到锁外，避免持锁做 IO。
 _SOURCE_LOCK = threading.Lock()
+
+# 主源与兜底源都拿不到的代码连续轮数：停牌股长期没有报价，不能因此把兜底源熔断。
+_missing_streak = {}
 
 # A股多源轮询游标：原先藏在 get_quotes_batch 的函数属性里（getattr/setattr），
 # 读-改-写非原子、并发调用会跳号。改为模块级变量 + 专用锁。
@@ -337,6 +394,35 @@ def _source_recover(name):
         SOURCE_DISABLED.discard(name)
         SOURCE_DISABLED_TS.pop(name, None)
         SOURCE_FAIL_COUNTS[name] = 0
+        _missing_streak.clear()
+
+
+def _note_missing_codes(missing, fallback_fill):
+    """登记本轮主源与兜底源都没给出有效报价的代码，返回「首次缺失」子集。
+
+    连续两轮以上都拿不到的代码（典型：停牌股）视为长期无报价：兜底源返回空
+    不再计入它的失败次数，避免把健康的腾讯源误熔断。首次缺失仍照常计数，
+    保证兜底源整体不可用时熔断机制照常生效。
+    """
+    fresh = []
+    with _SOURCE_LOCK:
+        for code in missing:
+            quote = fallback_fill.get(code)
+            if quote is not None and _is_usable_quote(quote):
+                _missing_streak.pop(code, None)
+                continue
+            streak = _missing_streak.get(code, 0) + 1
+            _missing_streak[code] = streak
+            if streak <= 1:
+                fresh.append(code)
+    return fresh
+
+
+def _clear_present_codes(codes, results):
+    with _SOURCE_LOCK:
+        for code in codes:
+            if code in results and _is_usable_quote(results[code]):
+                _missing_streak.pop(code, None)
 
 
 A_SHARE_SOURCES = ('tencent', 'sina', 'eastmoney', 'tencent_sqt', 'eastmoney_his',
@@ -407,9 +493,7 @@ def _is_usable_quote(rec, require_change_pct=False):
                 return False
         except (TypeError, ValueError):
             return False
-    if require_change_pct and change_pct is None:
-        return False
-    return True
+    return not (require_change_pct and change_pct is None)
 
 
 def _filter_valid_quotes(results):
@@ -981,8 +1065,8 @@ def get_quotes_eastmoney_his_batch(codes):
     整数价存储，需 ÷100。secid 格式：1.code(沪) / 0.code(深)
     字段：f43=最新价*100  f44=最高*100  f45=最低*100  f46=今开*100  f58=名称  f60=昨收*100  f170=涨跌幅*100
     """
-    import urllib.request
     import json as _json
+    import urllib.request
     from concurrent.futures import ThreadPoolExecutor
 
     secid_map = {}  # secid -> canonical code
@@ -1062,8 +1146,8 @@ def get_quotes_eastmoney_batch(codes):
     secid格式: 1.{code}(沪市) / 0.{code}(深市)
     f2=最新价 f3=涨跌幅 f12=代码 f13=市场 f14=名称 f15=最高 f16=最低 f17=今开 f18=昨收
     """
-    import urllib.request
     import json as _json
+    import urllib.request
 
     secids = []
     for code in codes:
@@ -1171,9 +1255,15 @@ def get_quotes_wscn_batch(codes):
     except Exception as e:
         print(f'[WSCN Batch] failed: {e}')
         return {}
-    payload = (data or {}).get('data') or {}
-    fields = payload.get('fields') or []
-    snapshot = payload.get('snapshot') or {}
+    if not isinstance(data, dict):
+        return {}
+    payload = data.get('data')
+    if not isinstance(payload, dict):
+        return {}
+    fields = payload.get('fields')
+    snapshot = payload.get('snapshot')
+    if not isinstance(fields, list) or not isinstance(snapshot, dict):
+        return {}
     idx = {f: i for i, f in enumerate(fields)}
     if 'last_px' not in idx:
         return {}
@@ -1452,8 +1542,10 @@ def get_quotes_batch(codes, source='auto', host=None):
 
     # 坏数据（None/0/负价/NaN）不参与源健康判定，也不允许上屏。
     batch_results = _filter_valid_quotes(batch_results)
+    _clear_present_codes(canonical_codes, batch_results)
     # 健康判定只对该源能覆盖的子集：上交所官方拿不到深市不是它的失败
-    if _batch_has_valid_result(batch_results, coverage):
+    primary_ok = _batch_has_valid_result(batch_results, coverage)
+    if primary_ok:
         _source_mark_success(cur_source)
     else:
         _source_mark_fail(cur_source, f'(结果: {len(batch_results)}/{len(coverage)})')
@@ -1471,8 +1563,11 @@ def get_quotes_batch(codes, source='auto', host=None):
         if _batch_has_valid_result(fallback_fill, missing):
             _source_mark_success(fallback_source)
         else:
-            _source_mark_fail(
-                fallback_source, f'(兜底结果: {len(fallback_fill)}/{len(missing)})')
+            fresh_missing = _note_missing_codes(missing, fallback_fill)
+            # 主源正常、只是个别代码持续无报价（停牌）时，不把兜底源记成失败
+            if not primary_ok or fresh_missing:
+                _source_mark_fail(
+                    fallback_source, f'(兜底结果: {len(fallback_fill)}/{len(missing)})')
         for c in missing:
             if c in fallback_fill:
                 batch_results[c] = fallback_fill[c]
@@ -1576,7 +1671,7 @@ def _get_kline_tencent(code, count=60, period='1min', latest_day_only=False):
     if latest_day_only and out:
         # 按最后一根的日期过滤：只保留同一交易日的数据（分时全天化）
         last_day = days[-1]
-        out = [k for k, d in zip(out, days) if d == last_day]
+        out = [k for k, d in zip(out, days, strict=True) if d == last_day]
     return out
 
 
@@ -1586,8 +1681,8 @@ def _get_kline_eastmoney(code, count=60, period='1min', latest_day_only=False):
     fqt=1 前复权
     latest_day_only: 仅保留最后一根K线所属交易日的数据（分时全天化）
     """
-    import urllib.request
     import json as _json
+    import urllib.request
 
     klt_map = {'1min': 1, 'daily': 101, 'weekly': 102}
     klt = klt_map.get(period, 1)
@@ -1653,16 +1748,24 @@ def _get_kline_eastmoney(code, count=60, period='1min', latest_day_only=False):
     if latest_day_only and result:
         # 按最后一根的日期过滤：只保留同一交易日的数据（分时全天化）
         last_day = days[-1]
-        result = [k for k, d in zip(result, days) if d == last_day]
+        result = [k for k, d in zip(result, days, strict=True) if d == last_day]
     return result
+
+
+def _source_label(source, host=None):
+    if source == 'tdx':
+        return f'TDX({host or DEFAULT_TDX_HOST})'
+    if source == 'auto':
+        return 'Auto(八源轮询)'
+    return 'Tencent'
 
 
 def check_single(code, name, target, direction, interval, log_file,
                  source='tdx', host=None, notify='popup'):
     """监控单只股票"""
-    source_label = f'TDX({host or DEFAULT_TDX_HOST})' if source == 'tdx' else 'Tencent'
-    print(f'========================================')
-    print(f'  PRICE ALERT MONITOR v5.5.2')
+    source_label = _source_label(source, host)
+    print('========================================')
+    print(f'  PRICE ALERT MONITOR v{VERSION}')
     print(f'  {name} ({code})')
     if direction == 'below':
         print(f'  Condition: price <= {target}')
@@ -1672,7 +1775,7 @@ def check_single(code, name, target, direction, interval, log_file,
         print(f'  Condition: price <= {target} OR price >= {target}')
     print(f'  Source: {source_label} | Interval: {interval}s')
     print(f'  Started: {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
-    print(f'========================================')
+    print('========================================')
     print()
 
     alert_below = direction in ('below', 'both')
@@ -1688,7 +1791,9 @@ def check_single(code, name, target, direction, interval, log_file,
                 print(f'[{datetime.datetime.now().strftime("%H:%M:%S")}] Price is None, skipping...')
                 time.sleep(interval)
                 continue
-            name = q['name']
+            quote_name = q.get('name')
+            if quote_name and quote_name != code:
+                name = quote_name
             now = datetime.datetime.now().strftime('%H:%M:%S')
             if not is_a_share_trading_time() or quote_is_stale(q):
                 alerted = False
@@ -1750,7 +1855,7 @@ def check_single(code, name, target, direction, interval, log_file,
             now = datetime.datetime.now().strftime('%H:%M:%S')
             print(f'[{now}] Error: {e}')
             # tdx连接失败时尝试重连
-            if source == 'tdx':
+            if source in ('tdx', 'auto'):
                 close_tdx_client()
             time.sleep(interval)
             continue
@@ -1777,23 +1882,43 @@ def _update_direction_latches(latches, key_prefix, below_hit, above_hit):
     return fired
 
 
-def check_multi(config_file, source='tdx', host=None, notify='popup'):
-    """从JSON配置文件监控多只股票"""
+def _emit_cli_alert(alert_latches, key_prefix, below_hit, above_hit, reasons, log_file, notify,
+                    now_str=''):
+    """按方向锁存发出一条或多条 CLI 预警（写日志 + 可选弹窗）。"""
+    for side in _update_direction_latches(alert_latches, key_prefix, below_hit, above_hit):
+        reason = reasons.get(side)
+        if not reason:
+            continue
+        prefix = f'[{now_str}] ' if now_str else ''
+        alert_line = f'{prefix}*** ALERT *** {reason}'
+        print(alert_line)
+        with open(log_file, 'a', encoding='utf-8') as f:
+            f.write(alert_line + '\n')
+        if notify == 'popup':
+            show_popup_async('价格预警', reason)
+
+
+def check_multi(config_file, source=None, host=None, notify='popup'):
+    """从JSON配置文件监控多只股票（支持目标价与涨跌幅两类预警）"""
     # utf-8-sig：与 GUI 写出的带 BOM 配置保持一致，手改配置也不会因此启动失败
-    with open(config_file, 'r', encoding='utf-8-sig') as f:
+    with open(config_file, encoding='utf-8-sig') as f:
         config = json.load(f)
 
     interval = config.get('interval', 5)
     log_file = config.get('log') or get_log_path('multi')  # 空串也视为未配置，避免 open('') OSError
     items = config.get('alerts', [])
+    # 命令行显式指定优先；否则沿用配置文件里的 source（GUI 配置默认 auto）
+    source = source or config.get('source') or 'tdx'
+    if source not in ('auto', 'tdx', 'tencent'):
+        source = 'tdx'
 
-    source_label = f'TDX({host or DEFAULT_TDX_HOST})' if source == 'tdx' else 'Tencent'
-    print(f'========================================')
-    print(f'  MULTI-STOCK PRICE ALERT MONITOR v5.5.2')
+    source_label = _source_label(source, host)
+    print('========================================')
+    print(f'  MULTI-STOCK PRICE ALERT MONITOR v{VERSION}')
     print(f'  Monitoring {len(items)} stock(s)')
     print(f'  Source: {source_label} | Interval: {interval}s')
     print(f'  Started: {datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
-    print(f'========================================')
+    print('========================================')
     print()
 
     # 一次性预警：条件持续为真只提醒一次；解除后再次满足才会重新提醒。
@@ -1803,59 +1928,93 @@ def check_multi(config_file, source='tdx', host=None, notify='popup'):
         now_str = datetime.datetime.now().strftime('%H:%M:%S')
 
         for item in items:
-            # 字段读取在 try 之外：配置项缺 code/target 或不是 dict 时 KeyError 会直接
+            # 字段读取在 try 之外：配置项缺 code 或不是 dict 时 KeyError 会直接
             # 崩掉整个监控循环（后续股票再也不检查）。先校验、坏项跳过。
-            if not isinstance(item, dict) or 'code' not in item or 'target' not in item:
+            if not isinstance(item, dict) or not item.get('code'):
                 print(f'[{now_str}] 跳过无效配置项: {item!r}')
                 continue
             code = item['code']
-            target = item['target']
+            target = _finite_float(item.get('target'))
+            if target is not None and target <= 0:
+                target = None
+            target_pct = _finite_float(item.get('target_pct'))
+            if target_pct is not None:
+                target_pct = abs(target_pct)
+                if target_pct == 0:
+                    target_pct = None
+            if target is None and target_pct is None:
+                continue                       # 既没目标价也没涨跌幅阈值 → 无需监控
             direction = item.get('dir', 'below')
+            pct_dir = item.get('pct_dir', 'both')
             name = item.get('name') or code
             alert_below = direction in ('below', 'both')
             alert_above = direction in ('above', 'both')
+            price_prefix = f'{code}_price'
+            pct_prefix = f'{code}_pct'
 
             try:
                 q = get_quote(code, source, host)
-                price = q.get('price')
+                price = _finite_float(q.get('price'))
                 if price is None:
                     print(f'[{now_str}] {name}({code}) Price is None, skipping')
                     continue
-                name = q.get('name', name)
+                quote_name = q.get('name')
+                if quote_name and quote_name != code:
+                    name = quote_name
                 if not is_a_share_trading_time() or quote_is_stale(q):
-                    _update_direction_latches(alert_latches, code, False, False)
+                    _update_direction_latches(alert_latches, price_prefix, False, False)
+                    _update_direction_latches(alert_latches, pct_prefix, False, False)
                     print(f'[{now_str}] {name}({code}) 非交易时段或行情已过期，跳过预警')
                     continue
 
-                below_hit = alert_below and price <= target
-                above_hit = alert_above and price >= target
+                fired_any = False
+                if target is not None:
+                    below_hit = alert_below and price <= target
+                    above_hit = alert_above and price >= target
+                    if below_hit or above_hit:
+                        reasons = {
+                            'below': (f'{name}({code}) 跌破 {format_price(code, target)} | '
+                                      f'当前: {format_price(code, price)}'),
+                            'above': (f'{name}({code}) 涨破 {format_price(code, target)} | '
+                                      f'当前: {format_price(code, price)}'),
+                        }
+                        _emit_cli_alert(alert_latches, price_prefix, below_hit, above_hit,
+                                        reasons, log_file, notify, now_str)
+                        fired_any = fired_any or below_hit or above_hit
+                    else:
+                        _update_direction_latches(alert_latches, price_prefix, False, False)
 
-                if below_hit or above_hit:
-                    # 按实际触发方向独立一次性提醒；未命中的方向解除锁存。
-                    for side in _update_direction_latches(
-                            alert_latches, code, below_hit, above_hit):
-                        if side == 'below':
-                            reason = (f'{name}({code}) 跌破 {format_price(code, target)} | '
-                                      f'当前: {format_price(code, price)}')
-                        else:
-                            reason = (f'{name}({code}) 涨破 {format_price(code, target)} | '
-                                      f'当前: {format_price(code, price)}')
-                        alert_line = f'[{now_str}] *** ALERT *** {reason}'
-                        print(alert_line)
-                        with open(log_file, 'a', encoding='utf-8') as f:
-                            f.write(alert_line + '\n')
-                        if notify == 'popup':
-                            show_popup_async('价格预警', reason)
-                else:
-                    _update_direction_latches(alert_latches, code, False, False)
-                    diff = price - target
+                change_pct = _finite_float(q.get('change_pct'))
+                if target_pct is not None and change_pct is not None:
+                    hit, hit_dir = check_pct_alert(change_pct, target_pct, pct_dir)
+                    pct_below = hit and hit_dir == '跌'
+                    pct_above = hit and hit_dir == '涨'
+                    if pct_below or pct_above:
+                        reasons = {
+                            'below': (f'{name}({code}) 跌幅 {abs(change_pct):.2f}% '
+                                      f'达到 {target_pct}% | 当前: {format_price(code, price)}'),
+                            'above': (f'{name}({code}) 涨幅 {abs(change_pct):.2f}% '
+                                      f'达到 {target_pct}% | 当前: {format_price(code, price)}'),
+                        }
+                        _emit_cli_alert(alert_latches, pct_prefix, pct_below, pct_above,
+                                        reasons, log_file, notify, now_str)
+                        fired_any = fired_any or pct_below or pct_above
+                    else:
+                        _update_direction_latches(alert_latches, pct_prefix, False, False)
+
+                if not fired_any:
+                    parts = []
+                    if target is not None:
+                        parts.append(f'target: {format_price(code, target)}, '
+                                     f'diff: {abs(price - target):.2f}')
+                    if target_pct is not None and change_pct is not None:
+                        parts.append(f'pct: {change_pct:+.2f}%')
                     print(f'[{now_str}] {name} = {format_price(code, price)} '
-                          f'(target: {format_price(code, target)}, '
-                          f'diff: {abs(diff):.2f})')
+                          f'({", ".join(parts)})')
 
             except Exception as e:
                 print(f'[{now_str}] {name}({code}) Error: {e}')
-                if source == 'tdx':
+                if source in ('tdx', 'auto'):
                     close_tdx_client()
 
         time.sleep(interval)
@@ -1874,7 +2033,7 @@ def main():
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
     parser = argparse.ArgumentParser(
-        description='A股价格预警监控 v5.5.2（通达信协议/腾讯接口双源）',
+        description=f'A股价格预警监控 v{VERSION}（通达信/腾讯/八源轮询）',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
@@ -1916,9 +2075,10 @@ JSON配置文件格式:
                         choices=['below', 'above', 'both'],
                         help='方向: below=跌破, above=涨破, both=双向')
     parser.add_argument('--interval', type=int, default=5, help='检查间隔秒数 (默认5)')
-    parser.add_argument('--source', type=str, default='tdx',
-                        choices=['tdx', 'tencent'],
-                        help='数据源: tdx=通达信协议(默认,~15ms) | tencent=腾讯接口(~155ms)')
+    parser.add_argument('--source', type=str, default=None,
+                        choices=['auto', 'tdx', 'tencent'],
+                        help='数据源: tdx=通达信协议(默认,~15ms) | tencent=腾讯接口(~155ms) '
+                             '| auto=八源轮询（--config 未指定时沿用配置文件里的 source）')
     parser.add_argument('--host', type=str, default='',
                         help='通达信服务器地址 (如 182.118.8.4:7709，默认郑州节点)')
     parser.add_argument('--log', type=str, default='', help='日志文件路径 (默认自动生成)')
@@ -1929,19 +2089,20 @@ JSON配置文件格式:
 
     args = parser.parse_args()
 
+    source = args.source or 'tdx'
     if args.config:
         check_multi(args.config, args.source, args.host or None, args.notify)
     elif args.code and args.target:
         if not args.name:
             try:
-                args.name = resolve_name(args.code, args.source, args.host or None)
+                args.name = resolve_name(args.code, source, args.host or None)
             except Exception:
                 args.name = args.code
 
         log_file = args.log or get_log_path(args.code)
         try:
             check_single(args.code, args.name, args.target, args.dir,
-                           args.interval, log_file, args.source,
+                           args.interval, log_file, source,
                            args.host or None, args.notify)
         finally:
             close_tdx_client()

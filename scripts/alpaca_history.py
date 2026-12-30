@@ -27,11 +27,12 @@ alpaca_history.py — Alpaca 美股历史数据（REST API，免费版 IEX 口�
 
 import datetime
 import json
+import os
 import threading
 import time
-import urllib.request
 import urllib.error
 import urllib.parse
+import urllib.request
 from zoneinfo import ZoneInfo
 
 # ============================================================
@@ -59,14 +60,60 @@ TZ_SH = ZoneInfo('Asia/Shanghai')      # 北京（K 线时间展示口径）
 # 周期映射：悬浮图周期 → Alpaca timeframe
 TIMEFRAME_MAP = {'1min': '1Min', 'daily': '1Day', 'weekly': '1Week'}
 
-# 美股数据必须走本地代理（直连访问不到 Alpaca，用户指定 127.0.0.1:7890）
-# 显式传 dict 覆盖：既不直连，也不会误用环境变量里的其它代理
+# 美股默认走本地代理（直连访问不到 Alpaca 时用 127.0.0.1:7890），可通过
+# 设置页「美股代理」或环境变量 STOCK_MONITOR_ALPACA_PROXY 覆盖：
+#   host:port  → 走该 HTTP 代理
+#   direct     → 直连（同时忽略系统代理环境变量）
+#   留空       → 用环境变量，仍为空则回退默认 127.0.0.1:7890
+DEFAULT_PROXY = '127.0.0.1:7890'
+PROXY_ENV_VAR = 'STOCK_MONITOR_ALPACA_PROXY'
 PROXY_HOST = '127.0.0.1'
 PROXY_PORT = 7890
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({
-    'http': f'http://{PROXY_HOST}:{PROXY_PORT}',
-    'https': f'http://{PROXY_HOST}:{PROXY_PORT}',
-}))
+
+
+def _build_opener(host, port):
+    if host:
+        proxy_url = f'http://{host}:{port}'
+        return urllib.request.build_opener(urllib.request.ProxyHandler({
+            'http': proxy_url,
+            'https': proxy_url,
+        }))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def parse_proxy(value):
+    """把配置/环境变量里的代理写法归一为 (host, port)；direct/none → ('', 0)。"""
+    text = (value or '').strip()
+    if not text:
+        text = (os.environ.get(PROXY_ENV_VAR) or '').strip()
+    if not text:
+        text = DEFAULT_PROXY
+    if text.lower() in ('direct', 'none', 'off'):
+        return '', 0
+    if '://' in text:
+        text = text.split('://', 1)[1]
+    text = text.split('/', 1)[0]
+    host, sep, port_text = text.rpartition(':')
+    if not sep or not host:
+        host, port_text = text, '7890'
+    try:
+        port = int(port_text)
+    except ValueError:
+        port = 7890
+    if not (0 < port < 65536):
+        port = 7890
+    return host.strip(), port
+
+
+def configure_proxy(proxy=''):
+    """应用代理配置（设置保存 / 启动时调用）；空值按环境变量→默认代理处理。"""
+    global PROXY_HOST, PROXY_PORT, _OPENER
+    host, port = parse_proxy(proxy)
+    PROXY_HOST, PROXY_PORT = host, port
+    _OPENER = _build_opener(host, port)
+
+
+_OPENER = _build_opener(PROXY_HOST, PROXY_PORT)
 
 # ============================================================
 # 凭证（由 floating_window 启动时从配置注入）
@@ -186,7 +233,6 @@ _cool_until = 0.0        # 收到 429 后的冷却截止时间
 
 def _allow_request():
     """本地节流：60 秒窗口内不超过 MAX_REQ_PER_MIN 次；429 冷却期内直接拒绝"""
-    global _cool_until
     now = time.time()
     with _rate_lock:
         if now < _cool_until:
@@ -336,11 +382,11 @@ def _merge_daily_sessions(day_rows, overnight_rows):
     def _put(day, row, is_overnight):
         o = _bar_number(row, 'o')
         h = _bar_number(row, 'h')
-        l = _bar_number(row, 'l')
+        low = _bar_number(row, 'l')
         c = _bar_number(row, 'c')
         item = merged.get(day)
         if item is None:
-            merged[day] = {'o': o, 'h': h, 'l': l, 'c': c,
+            merged[day] = {'o': o, 'h': h, 'l': low, 'c': c,
                            'v': _bar_number(row, 'v')}
             return
         if is_overnight and o > 0:
@@ -348,7 +394,7 @@ def _merge_daily_sessions(day_rows, overnight_rows):
         elif not is_overnight and c > 0:
             item['c'] = c                      # 日盘更晚：收盘价取日盘
         item['h'] = max(item['h'], h)
-        lows = [x for x in (item['l'], l) if x > 0]
+        lows = [x for x in (item['l'], low) if x > 0]
         item['l'] = min(lows) if lows else 0.0
         item['v'] += _bar_number(row, 'v')
 
@@ -422,6 +468,9 @@ def _resolve_prev_close(bars_desc, now_et=None):
     return prev, latest_close
 
 
+DAILY_BARS_PER_SYMBOL = 32     # 40 自然日约 28 个交易日，留余量按 32 根/只估算
+
+
 def _fetch_daily_bars(codes):
     """批量拉最近 2 根日K（降序），返回 ({symbol: [bar, ...]}, 请求失败的 symbol 集)"""
     out = {}
@@ -429,8 +478,10 @@ def _fetch_daily_bars(codes):
     # 必须显式传 start：实测不传 start 时 Alpaca 返回 bars=null（空），
     # 40 自然日足够覆盖 2 根日K（长假/停牌也够）
     start = (datetime.datetime.now(TZ_ET) - datetime.timedelta(days=40)).date().isoformat()
-    for i in range(0, len(codes), SYMBOLS_PER_BATCH):
-        chunk = codes[i:i + SYMBOLS_PER_BATCH]
+    # limit 是整次请求的总条数上限（1000）：按每股 32 根估算分块，自选股再多也不会截断
+    chunk_size = max(1, min(SYMBOLS_PER_BATCH, 1000 // DAILY_BARS_PER_SYMBOL))
+    for i in range(0, len(codes), chunk_size):
+        chunk = codes[i:i + chunk_size]
         data = _http_get('/stocks/bars', {
             'symbols': ','.join(chunk),
             'timeframe': '1Day',
@@ -590,6 +641,9 @@ def _latest_snapshot_batch_serialized(codes, force):
         if in_window and not isinstance(quote, dict):
             continue                            # 畸形/缺失报价进入退避，不拖垮同批其它股票
         quote = quote if isinstance(quote, dict) else {}
+        if (in_window and latest_close is None and not quote.get('p')
+                and quote.get('bp') and quote.get('ap')):
+            continue                            # 昨收未知无法判宽价差：双侧报价暂不采信
         quote_price = _quote_price(quote, ref=latest_close)
         if in_window and sym not in quotes:
             continue                            # 缺报价进入 60s 退避，不用收盘价冒充成功刷新
@@ -651,6 +705,13 @@ _assets_cache = {}                 # {symbol: name} 进程内缓存
 _assets_loaded = False
 _assets_ts = 0.0
 _assets_lock = threading.Lock()
+_assets_load_lock = threading.Lock()   # 串行化全量拉取，避免并发线程重复打接口
+_assets_failed_at = 0.0                # 上次拉取失败时间（失败冷却，避免每次输入都重试）
+ASSETS_RETRY_BACKOFF = 60
+
+
+def _assets_in_cooldown():
+    return bool(_assets_failed_at) and (time.time() - _assets_failed_at) < ASSETS_RETRY_BACKOFF
 
 
 def _load_assets(max_pages=6):
@@ -660,36 +721,41 @@ def _load_assets(max_pages=6):
     免费版默认 paper 账户 → 先打 paper 地址；paper key 打实盘地址会 401，
     此时再兜底试实盘地址（覆盖用实盘账户的用户）。
     该接口不属于行情数据，不占 feed 口径限制；美股 active 约 1 万多只，
-    limit=10000 约 2 页拉完。拉取失败保留旧缓存，下次调用重试。
+    limit=10000 约 2 页拉完。拉取失败保留旧缓存并进入 60 秒冷却，避免
+    断网时每次输入都重试两个 base × 10 秒超时。返回是否加载成功。
     """
-    global _assets_loaded, _assets_ts
-    for base in (TRADING_API, LIVE_API):
-        names = {}
-        token = None
-        for _ in range(max_pages):
-            params = {'status': 'active', 'asset_class': 'us_equity', 'limit': 10000}
-            if token:
-                params['page_token'] = token
-            # quiet_401：换 base 兜底时的 401 是地址不适用，不是凭证错误
-            data = _http_get('/assets', params, timeout=10, base=base, quiet_401=True)
-            if data is None:
-                break                            # 该 base 不可用（如 paper key 打实盘），换下一个
-            rows = data if isinstance(data, list) else []
-            for a in rows:
-                sym = (a or {}).get('symbol')
-                nm = (a or {}).get('name')
-                if sym and nm:
-                    names[sym.upper()] = nm
-            token = (data or {}).get('next_page_token') if isinstance(data, dict) else None
-            if not rows or not token:
-                break
-        if names:
-            with _assets_lock:
-                _assets_cache.update(names)
-                _assets_loaded = True
-                _assets_ts = time.time()
-            print(f'[Alpaca] 已加载 {len(names)} 只美股名称')
-            return
+    global _assets_loaded, _assets_ts, _assets_failed_at
+    with _assets_load_lock:
+        for base in (TRADING_API, LIVE_API):
+            names = {}
+            token = None
+            for _ in range(max_pages):
+                params = {'status': 'active', 'asset_class': 'us_equity', 'limit': 10000}
+                if token:
+                    params['page_token'] = token
+                # quiet_401：换 base 兜底时的 401 是地址不适用，不是凭证错误
+                data = _http_get('/assets', params, timeout=10, base=base, quiet_401=True)
+                if data is None:
+                    break                        # 该 base 不可用（如 paper key 打实盘），换下一个
+                rows = data if isinstance(data, list) else []
+                for a in rows:
+                    sym = (a or {}).get('symbol')
+                    nm = (a or {}).get('name')
+                    if sym and nm:
+                        names[sym.upper()] = nm
+                token = (data or {}).get('next_page_token') if isinstance(data, dict) else None
+                if not rows or not token:
+                    break
+            if names:
+                with _assets_lock:
+                    _assets_cache.update(names)
+                    _assets_loaded = True
+                    _assets_ts = time.time()
+                    _assets_failed_at = 0.0
+                print(f'[Alpaca] 已加载 {len(names)} 只美股名称')
+                return True
+        _assets_failed_at = time.time()
+        return False
 
 
 def get_symbol_name(symbol, refresh_hours=24):
@@ -701,7 +767,7 @@ def get_symbol_name(symbol, refresh_hours=24):
         if sym in _assets_cache:
             return _assets_cache[sym]
         need_load = (not _assets_loaded) or (time.time() - _assets_ts > refresh_hours * 3600)
-    if need_load:
+    if need_load and not _assets_in_cooldown():
         try:
             _load_assets()
         except Exception as e:
@@ -721,7 +787,7 @@ def search_symbols_by_name(query, limit=20):
         return []
     with _assets_lock:
         need_load = (not _assets_loaded) or (time.time() - _assets_ts > 24 * 3600)
-    if need_load:
+    if need_load and not _assets_in_cooldown():
         try:
             _load_assets()
         except Exception as e:

@@ -10,7 +10,7 @@ _SCRIPTS = os.path.join(os.path.dirname(_HERE), 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import price_alert as pa  # noqa: E402
+import price_alert as pa
 
 
 class _Resp:
@@ -88,7 +88,7 @@ def test_wscn_batch_parses_and_derives_yest(patch_http):
 
 def test_wscn_maps_by_field_name_not_position(patch_http):
     obj = json.loads(WSCN_PAYLOAD)
-    pairs = list(zip(obj['data']['fields'], obj['data']['snapshot']['601398.SS']))
+    pairs = list(zip(obj['data']['fields'], obj['data']['snapshot']['601398.SS'], strict=False))
     pairs.reverse()
     obj['data']['fields'] = [p[0] for p in pairs]
     obj['data']['snapshot']['601398.SS'] = [p[1] for p in pairs]

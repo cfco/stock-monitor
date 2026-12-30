@@ -1,7 +1,7 @@
 [project]
 name = "stock-monitor"
-version = "5.5.2"
-description = "Stock Monitor 桌面悬浮窗版 v5.5.2"
+version = "5.6.0"
+description = "Stock Monitor 桌面悬浮窗版 v5.6.0"
 requires-python = ">=3.10"
 dependencies = [
     "PySide6-Essentials>=6.5.0",
@@ -10,3 +10,27 @@ dependencies = [
     "websocket-client>=1.9.2",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.14.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+ignore = [
+    "B008",       # Qt API 习惯在默认参数里构造对象
+    "RUF001", "RUF002", "RUF003",   # 中文注释/字符串里的全角标点
+    "SIM105", "SIM108", "SIM110", "SIM117",  # 保留现有显式写法，不强制改写
+]
+
+[tool.ruff.lint.per-file-ignores]
+"floating_window.py" = ["E402"]
+"tests/*.py" = ["E402"]

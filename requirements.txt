@@ -1,4 +1,5 @@
-PySide6-Essentials>=6.5.0
-eltdx>=0.1.0
-websocket-client>=1.9.2
-tzdata>=2026.5
+# 与 pyproject.toml / uv.lock 保持一致；CI 优先使用 uv sync --frozen
+PySide6-Essentials==6.11.1
+eltdx==1.2.0
+websocket-client==1.9.2
+tzdata==2026.5

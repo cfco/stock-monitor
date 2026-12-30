@@ -8,10 +8,9 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'scripts'))
 
-import pytest
-
 import alpaca_history as H
 import alpaca_stream as S
+import pytest
 
 
 class _FakeThread:

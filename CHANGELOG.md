@@ -2,6 +2,53 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号对应 git tag。
 
+## [5.6.0] - 2026-12-30
+
+### 修正
+- **托盘右键菜单悬空**：`QMenu` 无 parent 且未保留引用，`_build_tray_icon()` 返回后
+  被 Python 回收，右键托盘菜单可能不显示或崩溃；改为 `QMenu(self)` 并保存到
+  `self._tray_menu`
+- **设置页空代码行被静默丢弃**：只填名称/备注但代码为空的点保存直接消失；现在
+  空白行忽略、填了其它内容却缺代码的行报错阻止保存（名称反查未回填时不再丢数据）
+- **关闭设置页时后台解析线程未收尾**：对话框关闭/保存后失效 generation、取消防抖
+  线程并断开信号；运行中的线程由模块级注册表保活到结束，不再回调已销毁的控件
+- **停牌股误熔断兜底源**：主源正常、仅个别代码持续无报价（停牌）时，兜底源返回空
+  不再记失败；主源失败或首次缺失仍照常计数
+- **脏时间戳打死取数线程**：`quote_ts` 为 0/负数/越界/毫秒统一归一为合法 Unix 秒，
+  非法值不再交给 `datetime.fromtimestamp()`；`quote_is_stale` 对非法时间戳按过期处理
+- **美股分时只有 1 小时**：`_fetch_us_klines` 由 60 根改为 1000 根（Alpaca 上限），
+  覆盖完整日盘/夜盘时段，与 A 股分时全天化口径一致
+- **昨收未知时宽价差中值仍被采信**：WS 报价在昨收缓存为空时先登记补拉、不写入缓存；
+  REST 快照在基准缺失且无最近成交价时跳过双侧报价
+- **CLI 名称被代码覆盖 / 忽略涨跌幅预警**：`check_single` / `check_multi` 不再用
+  TDX 返回的代码覆盖股票名；`check_multi` 支持 `target_pct` 并按配置里的 `source`
+  轮询，`--source` 新增 `auto` 选项，帮助/文档同步到八源轮询
+
+### 优化
+- **代理可配置**：`alpaca.proxy` / 环境变量 `STOCK_MONITOR_ALPACA_PROXY` 支持
+  `host:port` 与 `direct` 直连，默认仍为 `127.0.0.1:7890`；设置页新增「美股代理」
+- **美股状态可见**：底栏新增 `US` 状态灯（已连接/连接中/认证失败/休市），悬停显示
+  具体错误与当前代理，认证失败不再只写日志
+- **名称解析防抖与失败退避**：设置页代码/名称解析 200ms 防抖并取消上一次在途请求；
+  Alpaca assets 全量拉取加锁串行化，失败后 60 秒冷却，断网时不再每次输入都重试
+- **窗口位置记忆**：拖动后退出保存 `window_pos`，下次启动恢复并钳制到屏幕内
+- **主题/底栏细节**：主题切换后保留数据源健康颜色与 US 状态灯；重建卡片保留用户宽度；
+  `_ScreenColorDetector` 只抓窗口周边小区域而非整屏；K 线缓存改为 O(1) LRU 淘汰
+- **REST 日K分块**：按每股 32 根估算分块（上限 31 只/请求），自选股变多也不会被
+  `limit=1000` 截断；`wscn` 响应结构增加类型守卫；`secret_store` 显式声明
+  `LocalFree` 原型；清理死代码（`stop_monitor`、未使用的 `klines` 预填路径等）
+
+### 工程
+- 版本号收敛到 `scripts/version.py` 单一来源，新增一致性测试
+- `pyproject.toml` 增加 pytest/ruff 配置与 dev 依赖组，`uv.lock` 锁定；
+  `requirements.txt` 固定版本；`.python-version` 对齐 CI 的 3.12
+- CI `test` job 改为 `uv sync --frozen` + `ruff check` + `pytest`；`build-windows`
+  打包前在 Windows 上跑测试覆盖 DPAPI 真加解密路径
+- 移除仓库内历史审计产物 `audit-raw/`，补充 MIT LICENSE 文件与 `.gitignore` 缓存项
+- 新增 `tests/test_review_fixes.py` 等回归用例（托盘菜单、空代码行、解析线程收尾、
+  兜底源健康、时间戳、代理/直连、assets 冷却、CLI 涨跌幅、版本一致性、US 状态灯、
+  屏幕采样区域、LRU、DPAPI 往返）
+
 ## [5.5.2] - 2026-12-28
 
 ### 修正

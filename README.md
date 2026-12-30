@@ -1,4 +1,4 @@
-# Stock Monitor 桌面悬浮窗 v5.5.2
+# Stock Monitor 桌面悬浮窗 v5.6.0
 
 Windows 11 桌面 **A 股 + 美股** 监控悬浮窗：无边框、置顶、半透明、可拖拽。目标价 + 单日涨跌幅双预警，鼠标悬停显示 K 线图。
 
@@ -40,7 +40,7 @@ Windows 11 桌面 **A 股 + 美股** 监控悬浮窗：无边框、置顶、半�
 - **批量请求**：每个接口一次请求多只股票，减少网络开销；腾讯返回按 `v_<code>` 变量名严格映射，`sh000001` 与 `sz000001` 同数字代码不会错挂
 - **紧凑布局**：窗口宽度 200-320px（默认 300），单行卡片显示完整行情；最多显示 10 条，超出可滚动
 - **卡片新鲜度**：每张卡片右侧显示自己的最近行情时间（`HH:MM`，完整秒数在悬停与底栏）；非交易时段展示的是收盘价，价格与时间一并置灰并在悬停时标注「不参与预警」，不会把整晚不动的旧价当成实时价；窗口窄于 292px 时时间列整列隐藏而不是裁成半截；名称被截断时悬停可看全名 + 持仓 + 备注
-- **可视化设置**：内置设置对话框，增删改监控股票、调整刷新间隔和数据源，保存即生效；保存前统一校验代码/价格/涨跌幅，非法项阻止保存并明确提示
+- **可视化设置**：内置设置对话框，增删改监控股票、调整刷新间隔和数据源，保存即生效；保存前统一校验代码/价格/涨跌幅，非法项阻止保存并明确提示（填了名称/备注等却缺少代码的行也会阻止保存，不再静默丢弃）
 
 ## 快速开始
 
@@ -78,8 +78,10 @@ chmod +x StockMonitor
 环境要求：Windows 10/11 或 Ubuntu 22.04+、Python >= 3.10、[uv](https://docs.astral.sh/uv/)
 
 ```bash
-uv sync                 # 创建 .venv 并安装依赖
+uv sync                 # 创建 .venv 并安装依赖（含 pytest / ruff）
 uv run floating_window.py
+uv run pytest           # 跑回归测试
+uv run ruff check .     # 静态检查
 ```
 
 Windows 下也可以双击 `run.vbs`（无 cmd 黑框）或 `run.bat`。`run.bat` 只负责首次建环境和启动一次；程序自身有单实例锁，不会再像旧版那样每 5 秒重复拉起。
@@ -103,7 +105,8 @@ Windows 下也可以双击 `run.vbs`（无 cmd 黑框）或 `run.bat`。`run.bat
 
 - **刷新间隔**：数据刷新周期（1-120 秒）
 - **K线图大小**：small / medium / large
-- **数据源**：auto（自动轮询）/ tencent（强制腾讯）/ tdx（强制通达信）
+- **数据源**：auto（八源自动轮询）/ tencent（强制腾讯）/ tdx（强制通达信）
+- **美股代理**：默认 `127.0.0.1:7890`；可填 `host:port` 自定义，填 `direct` 直连（也可用环境变量 `STOCK_MONITOR_ALPACA_PROXY` 覆盖）。底栏 `US` 状态灯显示实时流连接/认证/代理错误
 - **TDX服务器**：可填自定义通达信节点，留空用内置节点
 - **美股（Alpaca）**：勾选「启用美股」时弹窗录入 API Key / Secret（设置页不显示任何账号信息）。Windows 下凭证经 **DPAPI 加密**后保存到本地配置（`api_key_enc`/`secret_enc`，绑定本机用户，非明文）；Linux/macOS 拒绝持久化并提示使用 Windows；取消勾选不清除凭证，重新启用时弹窗预填旧值直接沿用；旧版明文凭证在 Windows 启动时自动迁移为密文
 - **监控列表**：新增/删除/编辑股票；填代码自动联想名称，代码为空时填名称（或拼音）自动反查代码，多个匹配弹窗选择
@@ -166,6 +169,7 @@ Windows 下也可以双击 `run.vbs`（无 cmd 黑框）或 `run.bat`。`run.bat
 | `tdx_host` | 自定义通达信节点（留空用内置；清空后会恢复内置节点，不再继续连旧地址） |
 | `tdx_nodes` | 自定义通达信节点数组（可选，优先级低于 `tdx_host`；格式非法时整段忽略，不影响其它配置） |
 | `alpaca.enabled` | 是否启用美股（Alpaca）行情 |
+| `alpaca.proxy` | 美股代理（可选）：`host:port`；`direct` 表示直连；留空用环境变量 `STOCK_MONITOR_ALPACA_PROXY`，仍为空则默认 `127.0.0.1:7890` |
 | `alpaca.api_key_enc` | Alpaca API Key ID 的 **DPAPI 密文**（仅 Windows；勾选「启用美股」时弹窗录入，设置页不显示。Linux/macOS 拒绝持久化） |
 | `alpaca.secret_enc` | Alpaca Secret Key 的 **DPAPI 密文**（同上；绑定本机 Windows 用户，拷走也解不开） |
 | `code` | 股票代码（A股 sh/sz 前缀，或美股 1-5 位字母） |
@@ -223,7 +227,7 @@ Windows 下也可以双击 `run.vbs`（无 cmd 黑框）或 `run.bat`。`run.bat
 | 休市兜底 | REST | `/v2/stocks/bars`（日K）+ `/v2/stocks/quotes/latest` | 休市显示最近收盘价 + 涨跌幅，按股票独立 60s TTL；失败/缺失退避，旧价标记 stale |
 | 股票名称 | REST | `/v2/assets`（交易 API：paper 地址优先，实盘兜底） | 全量拉一次进程内缓存，用于设置界面自动补名称 |
 
-免费版约束（代码已内置适配）：日盘实时仅 IEX feed（SIP 需付费），夜盘走 `v1beta1/overnight` 流与 `feed=overnight` / `feed=boats` REST（实测免费档可用，trades 延迟 15 分钟）；REST 限流 200 次/分钟，本地限流器按 180/分钟控制；**美股数据统一走本地代理 `127.0.0.1:7890`**（直连访问不到 Alpaca，REST 与 WebSocket 都走该代理）；WebSocket 在日盘与夜盘各连一条对应时段的流，04:00 / 20:00 主动换流。
+免费版约束（代码已内置适配）：日盘实时仅 IEX feed（SIP 需付费），夜盘走 `v1beta1/overnight` 流与 `feed=overnight` / `feed=boats` REST（实测免费档可用，trades 延迟 15 分钟）；REST 限流 200 次/分钟，本地限流器按 180/分钟控制；**美股默认走本地代理 `127.0.0.1:7890`**（REST 与 WebSocket 共用，可在设置页「美股代理」或环境变量 `STOCK_MONITOR_ALPACA_PROXY` 改成 `host:port` / `direct` 直连）；WebSocket 在日盘与夜盘各连一条对应时段的流，04:00 / 20:00 主动换流。底栏 `US` 状态灯实时显示已连接/连接中/认证失败/休市，鼠标悬停可看代理地址与具体错误。
 
 ## 免费接口实测清单（2026-09-22）
 
@@ -262,11 +266,11 @@ Windows 下也可以双击 `run.vbs`（无 cmd 黑框）或 `run.bat`。`run.bat
 发正式版本：
 
 ```bash
-git tag v5.5.2
-git push github v5.5.2
+git tag v5.6.0
+git push github v5.6.0
 ```
 
-工作流见 `.github/workflows/build-exe.yml`（`test` + `meta` → `build-windows` / `build-linux`：单测不过不出包；`meta` 一次算清可见性与发布参数，两个构建 job 只读结果，避免判断逻辑在两处漂移）。打包定义只有一份 `StockMonitor.spec`，本地与 CI 都执行 `pyinstaller --noconfirm --clean StockMonitor.spec`；CI 打包前会用模板配置覆盖本机配置，产物里不会带上你的自选股。
+工作流见 `.github/workflows/build-exe.yml`（`test` + `meta` → `build-windows` / `build-linux`：单测不过不出包；`test` 用 `uv sync --frozen` 按 `uv.lock` 装依赖并跑 `ruff check` + `pytest`，`build-windows` 打包前也在 Windows 上跑一遍测试覆盖 DPAPI 真加解密路径；`meta` 一次算清可见性与发布参数，两个构建 job 只读结果，避免判断逻辑在两处漂移）。打包定义只有一份 `StockMonitor.spec`，本地与 CI 都执行 `pyinstaller --noconfirm --clean StockMonitor.spec`；CI 打包前会用模板配置覆盖本机配置，产物里不会带上你的自选股。
 
 构建产物：
 - `StockMonitor.exe` — Windows 单文件（无需安装 Python）
@@ -276,12 +280,17 @@ git push github v5.5.2
 
 ```
 stock-monitor/
-├── floating_window.py            # 主程序（悬浮窗 GUI + K 线悬浮图 + 市场分流）
+├── floating_window.py            # 主程序（配置读写 + 取数线程 + 设置页 + 主窗口）
 ├── scripts/
-│   ├── price_alert.py            # A股行情数据获取（多源轮询 + K 线）
+│   ├── price_alert.py            # A股行情数据获取（多源轮询 + K 线 + CLI 预警）
+│   ├── ui_theme.py               # 双主题配色与颜色代理
+│   ├── symbols.py                # 美股代码识别/归一
+│   ├── kline_view.py             # K 线悬浮图（纵轴计算 + 绘制控件）
+│   ├── quote_card.py             # 行情卡片 + 屏幕颜色采样检测器
 │   ├── alpaca_history.py         # 美股历史数据（REST：K 线 / 快照 / 昨收 / 名称）
 │   ├── alpaca_stream.py          # 美股实时行情（WebSocket + 统一取数入口）
 │   ├── secret_store.py           # 本地凭证 DPAPI 加密存储（Alpaca Key/Secret）
+│   ├── version.py                # 版本号唯一来源（pyproject/README/CHANGELOG 由测试校验一致）
 │   ├── watchlist_config.json     # 本机自选股配置（含加密凭证，不入库）
 │   └── watchlist_config.example.json  # 配置模板（随包释放的默认值）
 ├── .github/workflows/
@@ -289,8 +298,9 @@ stock-monitor/
 ├── run.bat / run.vbs             # Windows 启动脚本（run.bat 仅启动一次）
 ├── tests/                        # pytest 回归测试（A 股数据层 / GUI / 美股）
 ├── logs/                         # 运行时日志（自动创建，不入库）
-├── pyproject.toml                # 项目配置
-└── requirements.txt              # 依赖列表
+├── pyproject.toml                # 项目配置（依赖 / pytest / ruff 规则）
+├── uv.lock                       # 锁定依赖（CI 用 uv sync --frozen）
+└── requirements.txt              # 固定版本依赖列表（pip 兜底）
 ```
 
 ## 技术栈

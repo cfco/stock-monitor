@@ -16,7 +16,7 @@ def non_windows(monkeypatch):
 
 
 def test_non_windows_encrypt_refuses_plaintext_equivalent(non_windows):
-    with pytest.raises(SS.SecretStoreError, match='Linux/macOS.*拒绝保存'):
+    with pytest.raises(SS.SecretStoreError, match=r'Linux/macOS.*拒绝保存'):
         SS.encrypt('secret-value')
 
 
@@ -61,3 +61,15 @@ def test_non_windows_does_not_treat_legacy_base64_as_secure(non_windows):
         'secret_enc': base64.b64encode(b'old-secret').decode('ascii'),
     }
     assert SS.load_alpaca_creds(alc) == ('', '')
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='DPAPI 仅 Windows 提供')
+def test_windows_dpapi_round_trip():
+    """真实 DPAPI 加解密往返（只在 Windows runner 上执行，Linux CI 自动跳过）。"""
+    assert SS._IS_WINDOWS is True
+    assert SS.encrypt('') == ''
+    cipher = SS.encrypt('super-secret-value')
+    assert cipher and 'super-secret-value' not in cipher
+    assert SS.decrypt(cipher) == 'super-secret-value'
+    assert SS.decrypt('not-valid-base64!!') == ''
+    assert SS.decrypt(cipher[:-4] + 'AAAA') == ''       # 损坏密文不崩溃，按无凭证降级

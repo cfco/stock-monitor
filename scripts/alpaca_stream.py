@@ -24,9 +24,8 @@ import json
 import threading
 import time
 
-import websocket  # websocket-client 库
-
 import alpaca_history
+import websocket  # websocket-client 库
 
 STREAM_URL = 'wss://stream.data.alpaca.markets/v2/iex'   # 日盘 IEX 流（路径必须小写，大写 /v2/IEX 实测 404）
 STREAM_URL_OVERNIGHT = 'wss://stream.data.alpaca.markets/v1beta1/overnight'   # 夜盘流（免费档实测可认证）
@@ -37,6 +36,26 @@ POLL_INTERVAL = 15          # 非数据窗口下的轮询间隔（秒）
 CONNECT_TIMEOUT = 5         # TCP/代理/TLS/WebSocket 握手各阶段的 socket 超时（秒）
 CLOSE_TIMEOUT = 3           # 主动关闭时等待 close frame 的上限（秒）
 CLOCK_SKEW = 5              # 行情事件时间允许略超前本地时钟的秒数
+
+
+# ============================================================
+# 连接状态（供界面显示：认证失败/代理不通不再只藏在日志里）
+# ============================================================
+_status_lock = threading.Lock()
+_status = {'state': 'idle', 'message': '未启用', 'updated': 0.0}
+
+
+def _set_status(state, message=''):
+    with _status_lock:
+        _status['state'] = state
+        _status['message'] = message
+        _status['updated'] = time.time()
+
+
+def get_status():
+    """返回当前流状态快照：{'state': idle|connecting|connected|error, 'message', 'updated'}"""
+    with _status_lock:
+        return dict(_status)
 
 
 # ============================================================
@@ -211,7 +230,8 @@ class _AlpacaStreamThread(threading.Thread):
         self._authed = False          # 本次连接是否已完成认证（决定何时发订阅）
         self._session_error = False   # 认证后异常断线不能重置退避
         self._credentials = _credential_snapshot()
-        self._generation = 0          # symbols/凭证变更时使正在握手的连接失效
+        self._proxy = (alpaca_history.PROXY_HOST, alpaca_history.PROXY_PORT)
+        self._generation = 0          # symbols/凭证/代理变更时使正在握手的连接失效
         self.stopping = False         # 已被要求停止（生命周期管理据此判断能否复用）
 
     # ---------- 控制接口 ----------
@@ -227,12 +247,14 @@ class _AlpacaStreamThread(threading.Thread):
             _close_websocket(self._ws)
 
     def credentials_changed(self):
-        """凭证变化时废弃当前连接，即使订阅列表相同也重新认证。"""
+        """凭证或代理变化时废弃当前连接，即使订阅列表相同也重新认证/重连。"""
         credentials = _credential_snapshot()
+        proxy = (alpaca_history.PROXY_HOST, alpaca_history.PROXY_PORT)
         with self._symbols_lock:
-            if credentials == self._credentials:
+            if credentials == self._credentials and proxy == self._proxy:
                 return
             self._credentials = credentials
+            self._proxy = proxy
             self._generation += 1
         _close_websocket(self._ws)
 
@@ -240,6 +262,7 @@ class _AlpacaStreamThread(threading.Thread):
         self.stopping = True
         self._stop_event.set()
         _close_websocket(self._ws)
+        _set_status('idle', '实时流已停止')
 
     def _get_symbols(self):
         with self._symbols_lock:
@@ -253,6 +276,12 @@ class _AlpacaStreamThread(threading.Thread):
             url = _stream_url()
             # 无凭证/无订阅/不在数据窗口（含周末空档）→ 休眠等待
             if not symbols or not alpaca_history.has_credentials() or url is None:
+                if not symbols:
+                    _set_status('idle', '未订阅美股')
+                elif not alpaca_history.has_credentials():
+                    _set_status('idle', '未配置 Alpaca 凭证')
+                else:
+                    _set_status('idle', '美股休市（实时流待机）')
                 self._stop_event.wait(POLL_INTERVAL)      # 可被 stop() 立刻打断
                 continue
 
@@ -261,6 +290,7 @@ class _AlpacaStreamThread(threading.Thread):
                 authed = self._run_once(symbols, url)
             except Exception as e:
                 print(f'[Alpaca WS] 连接异常: {e}')
+                _set_status('error', f'连接异常: {e}')
             # run_forever 会把连接/认证失败吞成正常返回（websocket-client 实测），
             # 所以「有没有抛异常」不能当判据 —— 只有真正认证过的一轮才算恢复，
             # 否则退避会恒被重置成 5 秒，代理没开时通宵每 5 秒重试一次
@@ -281,9 +311,11 @@ class _AlpacaStreamThread(threading.Thread):
         if self._stop_event.is_set():
             return False
         credentials = _credential_snapshot()
+        proxy_snapshot = (alpaca_history.PROXY_HOST, alpaca_history.PROXY_PORT)
         previous_timeout = websocket.getdefaulttimeout()
         with self._symbols_lock:
             self._credentials = credentials
+            self._proxy = proxy_snapshot
             generation = self._generation
 
         def _close_if_stopping(ws):
@@ -321,6 +353,8 @@ class _AlpacaStreamThread(threading.Thread):
             # 非正常关闭的错误都会走到这里，主循环负责退避重连
             self._session_error = True
             print(f'[Alpaca WS] 错误: {error}')
+            if not self._stop_event.is_set():
+                _set_status('error', f'连接错误: {error}')
 
         def on_close(ws, close_status, close_msg):
             # 正常断线仍保留「本轮认证过」供 run() 重置退避；停止或异常码不重置。
@@ -341,21 +375,25 @@ class _AlpacaStreamThread(threading.Thread):
                 on_error=on_error,
                 on_close=on_close,
             )
-            if generation != self._generation or credentials != _credential_snapshot():
+            if (generation != self._generation or credentials != _credential_snapshot()
+                    or proxy_snapshot != (alpaca_history.PROXY_HOST, alpaca_history.PROXY_PORT)):
                 return False
+            _set_status('connecting', '正在连接实时流…')
             # 到 04:00 / 20:00 主动断开：日盘与夜盘是两条不同的流，不能跨时段硬撑
             self._boundary_timer = threading.Timer(
                 alpaca_history.seconds_to_next_session_boundary(),
                 _close_websocket, args=(self._ws,))
             self._boundary_timer.daemon = True
             self._boundary_timer.start()
-            self._ws.run_forever(
-                ping_interval=20, ping_timeout=10,
-                http_proxy_host=alpaca_history.PROXY_HOST,
-                http_proxy_port=alpaca_history.PROXY_PORT,
-                http_proxy_timeout=CONNECT_TIMEOUT,
-                proxy_type='http',
-            )
+            proxy_kwargs = {}
+            if alpaca_history.PROXY_HOST:
+                proxy_kwargs = {
+                    'http_proxy_host': alpaca_history.PROXY_HOST,
+                    'http_proxy_port': alpaca_history.PROXY_PORT,
+                    'http_proxy_timeout': CONNECT_TIMEOUT,
+                    'proxy_type': 'http',
+                }
+            self._ws.run_forever(ping_interval=20, ping_timeout=10, **proxy_kwargs)
         finally:
             websocket.setdefaulttimeout(previous_timeout)
             timer = self._boundary_timer
@@ -382,6 +420,8 @@ class _AlpacaStreamThread(threading.Thread):
             msg = item.get('msg', '')
             if msg == 'authenticated':
                 self._authed = True
+                feed = '夜盘 overnight' if self._ws_url == STREAM_URL_OVERNIGHT else '日盘 IEX'
+                _set_status('connected', f'实时流已连接（{feed}）')
                 self._send_subscribe()
             return
         if t == 'subscription':
@@ -392,11 +432,14 @@ class _AlpacaStreamThread(threading.Thread):
             if code == 40110000:
                 # 认证失败：连接会被服务端断开，这里给明确提示便于排查（不打印凭证）
                 print('[Alpaca WS] 认证失败(40110000)：请在设置中检查 API Key/Secret')
+                _set_status('error', '认证失败(40110000)：请检查 API Key/Secret')
             elif code == 409:
                 # 该档位没有这条流的权限；行情自动回退 REST 快照，不影响卡片显示
                 print('[Alpaca WS] 当前数据档位不支持该流(409)，本时段回退 REST')
+                _set_status('error', '当前档位不支持该流(409)，已回退 REST')
             else:
                 print(f'[Alpaca WS] 服务端错误 {code}: {msg}')
+                _set_status('error', f'服务端错误 {code}: {msg}')
             return
         if t == 'hb':
             return                                   # 服务端心跳
@@ -410,6 +453,11 @@ class _AlpacaStreamThread(threading.Thread):
             # 与 REST 同一口径：成交价优先、宽价差直接丢弃这条报价。
             # 盘前挂单噪声大，中值当现价会显示假涨跌并可能误触目标价预警
             ref = alpaca_history.get_prev_close(sym) if sym else None
+            if ref is None and sym:
+                # 昨收未知时无法判价差宽窄：先登记补拉，这条报价不入缓存。
+                # 期间 REST 快照会给出昨收与价格；基准就绪后后续 WS 报价正常写入
+                _request_prev_close([sym])
+                return
             price = alpaca_history.pick_quote_price(
                 item.get('bp'), item.get('ap'), item.get('p'), ref)
             if price is not None:
@@ -462,6 +510,7 @@ def ensure_started(symbols):
         _pending_symbols = list(symbols)
         if not symbols or not alpaca_history.has_credentials():
             _stop_locked()
+            _set_status('idle', '未订阅美股' if not symbols else '未配置 Alpaca 凭证')
             return
         if _thread is not None and _thread.is_alive():
             if not _thread.stopping:

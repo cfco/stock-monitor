@@ -1,7 +1,7 @@
 """P0 回归：取数线程不能静默死掉 + 设置表格删行按按钮定位真实行"""
+import datetime
 import os
 import sys
-import datetime
 import threading
 import time
 import types

@@ -19,7 +19,7 @@ def cfg_file(tmp_path, monkeypatch):
 
 def test_save_config_roundtrip(cfg_file):
     assert fw.save_config({'interval': 3, 'alerts': [{'code': 'sh601398', 'name': '工商银行'}]})
-    with open(cfg_file, 'r', encoding='utf-8-sig') as f:
+    with open(cfg_file, encoding='utf-8-sig') as f:
         data = json.load(f)
     assert data['alerts'][0]['name'] == '工商银行'
     assert not os.path.exists(cfg_file + '.tmp')
@@ -38,7 +38,7 @@ def test_save_config_keeps_original_when_write_fails(cfg_file, monkeypatch):
     monkeypatch.setattr(json, 'dump', boom)
     assert fw.save_config({'interval': 9, 'alerts': []}) is False
     assert not os.path.exists(cfg_file + '.tmp')
-    with open(cfg_file, 'r', encoding='utf-8-sig') as f:
+    with open(cfg_file, encoding='utf-8-sig') as f:
         assert json.load(f) == original
 
 

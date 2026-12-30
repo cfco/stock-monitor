@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-floating_window.py — Stock Monitor 桌面悬浮窗 v5.5.2
+floating_window.py — Stock Monitor 桌面悬浮窗 v5.6.0
 PySide6 原生 Win11 风格悬浮窗：无边框、置顶、半透明、可拖拽
 数据获取复用 price_alert.py（A股）+ alpaca_*.py（美股 Alpaca 免费版）：
   - A股：八路免费接口轮询（腾讯×2 / 新浪 / 东方财富×2 / 华尔街见闻 / 同花顺 / 上交所官方）
@@ -9,17 +9,17 @@ PySide6 原生 Win11 风格悬浮窗：无边框、置顶、半透明、可拖�
 紧凑版：1/3 宽度，支持目标价 + 单日涨跌% 双预警
 """
 
-import os
-import sys
-import re
+import datetime
 import json
-import time
-import math
 import logging
 import logging.handlers
-import datetime
-import threading
+import math
+import os
 import queue
+import sys
+import threading
+import time
+
 
 def _resource_dir():
     """只读资源目录：源码运行时是项目根，打包成 exe 后是 PyInstaller 解包目录。"""
@@ -40,64 +40,80 @@ def _data_dir():
 
 
 sys.path.insert(0, os.path.join(_resource_dir(), 'scripts'))
-from price_alert import (
-    close_tdx_client, get_quotes_batch, get_kline_1min,
-    configure_tdx_nodes, format_price, get_source_health,
-    is_a_share_trading_time, is_bj_code, normalize_a_share_code,
-    price_decimals, quote_is_stale, search_stocks_by_name,
-)
 # 美股（Alpaca 免费版）：实时=WebSocket（alpaca_stream），历史/兜底=REST（alpaca_history）
 import alpaca_history
 import alpaca_stream
-import secret_store          # 本地凭证 DPAPI 加密（Alpaca Key/Secret）
-
-
-# 美股代码规则：1-5 位字母，可带类股后缀（如 AAPL / BRK.B）
-_US_SYMBOL_RE = re.compile(r'^[A-Za-z]{1,5}(\.[A-Za-z]{1,2})?$')
-
-
-def normalize_us_symbol(code):
-    """把输入归一化为 Alpaca 美股代码；非美股返回空串
-
-    规则：
-      - 直接匹配 1-5 位字母（AAPL、USB、BRK.B）→ 大写返回
-      - 支持腾讯式 us 前缀写法（usAAPL → AAPL）：整体不匹配时剥掉 us 前缀再试
-      - A 股代码（sh/sz/bj + 数字）含数字，天然不匹配本规则，不会误判
-    """
-    c = (code or '').strip()
-    if not c:
-        return ''
-    if _US_SYMBOL_RE.match(c):
-        return c.upper()
-    if c[:2].lower() == 'us' and _US_SYMBOL_RE.match(c[2:]):
-        return c[2:].upper()
-    return ''
-
-
-def is_us_symbol(code):
-    """判断是否为美股代码（行情分流 / 货币符号 / 市场标签共用的单一判定入口）"""
-    return bool(normalize_us_symbol(code))
-
-from PySide6.QtCore import Qt, QThread, Signal, QPoint, QRect, QTimer, QSize, QLockFile, QLocale
+import secret_store  # 本地凭证 DPAPI 加密（Alpaca Key/Secret）
+from kline_view import KLINE_SIZES as KLINE_SIZES
+from kline_view import KlineTooltip
+from kline_view import compute_kline_axis as compute_kline_axis
+from price_alert import (
+    check_pct_alert,
+    close_tdx_client,
+    configure_tdx_nodes,
+    format_price,
+    get_kline_1min,
+    get_quotes_batch,
+    get_source_health,
+    is_a_share_trading_time,
+    is_bj_code,
+    normalize_a_share_code,
+    quote_is_stale,
+    search_stocks_by_name,
+)
+from PySide6.QtCore import QLocale, QLockFile, QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
-    QFont, QColor, QPalette, QIcon, QPainter, QBrush, QPen,
-    QMouseEvent, QPaintEvent, QAction, QIntValidator, QDoubleValidator, QCursor,
+    QAction,
+    QColor,
+    QDoubleValidator,
+    QFont,
+    QIcon,
+    QMouseEvent,
+    QPainter,
+    QPen,
     QPixmap,
 )
 from PySide6.QtWidgets import (
-    QApplication, QWidget, QLabel, QVBoxLayout, QHBoxLayout,
-    QPushButton, QFrame, QGraphicsDropShadowEffect, QScrollArea,
-    QMessageBox, QSizePolicy,
-    QDialog, QLineEdit, QComboBox, QTableWidget, QTableWidgetItem,
-    QHeaderView, QFormLayout, QGroupBox, QSpinBox, QCheckBox,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
     QStyledItemDelegate,
-    QSystemTrayIcon, QMenu,
+    QSystemTrayIcon,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
 )
+from quote_card import CARD_TIME_MIN_WINDOW_WIDTH, QuoteCard, _ScreenColorDetector
+from symbols import is_us_symbol, normalize_us_symbol
+from ui_theme import (
+    COLOR_ALERT,
+    COLOR_CLOSED,
+    COLOR_DOWN,
+    COLOR_FLAT,
+    get_color,
+    get_current_theme,
+    set_theme,
+)
+from version import VERSION
 
 # ============================================================
 # 配置
 # ============================================================
-VERSION = "5.5.2"
 # 源码运行：项目内 scripts/watchlist_config.json
 # 打包 exe：exe 同级的 watchlist_config.json（用户可直接编辑，重启不丢）
 CONFIG_FILE = (
@@ -178,69 +194,6 @@ def setup_logging():
     sys.stderr = _LogTee(sys.stderr, logger, logging.ERROR)
     return logger
 
-# 颜色 - 涨跌色（两套主题共用）
-COLOR_UP = '#e74c3c'
-COLOR_DOWN = '#2ecc71'
-COLOR_FLAT = '#95a5a6'
-COLOR_ALERT = '#ff5555'
-COLOR_TRIGGERED = '#00e676'  # 预警触发荧光绿
-COLOR_CLOSED = '#4a7fb5'     # 休市：既不是故障红也不是正常绿，避免和「卡住不更新」混淆
-
-# 双主题
-THEME_DARK = {
-    'bg': '#1a1a2e',
-    'bg_light': '#252540',
-    'text': '#ffffff',
-    'text_dim': '#aaaaaa',
-    'border': '#3a3a55',
-    'default_card': '#1a1a2e',
-}
-THEME_LIGHT = {
-    'bg': '#f5f5f5',
-    'bg_light': '#e8e8e8',
-    'text': '#1a1a1a',
-    'text_dim': '#666666',
-    'border': '#cccccc',
-    'default_card': '#ffffff',
-}
-
-# 当前主题（启动时默认深色）
-_current_theme = 'dark'
-_theme = THEME_DARK
-
-def get_color(key):
-    """获取当前主题颜色"""
-    return _theme.get(key, THEME_DARK[key])
-
-def set_theme(theme_name):
-    """切换主题: 'dark' 或 'light'"""
-    global _current_theme, _theme
-    _current_theme = theme_name
-    _theme = THEME_DARK if theme_name == 'dark' else THEME_LIGHT
-
-def get_current_theme():
-    return _current_theme
-
-# 兼容性: 保留 COLOR_BG 等名称但改为动态函数调用
-# 由于代码中大量使用 f'{COLOR_BG}' 拼接，这里用属性对象保持兼容
-class _ColorProxy:
-    """代理对象，str()时返回当前主题对应颜色"""
-    def __init__(self, key):
-        self.key = key
-    def __str__(self):
-        return get_color(self.key)
-    def __repr__(self):
-        return get_color(self.key)
-    def __format__(self, format_spec):
-        return get_color(self.key)
-
-COLOR_BG = _ColorProxy('bg')
-COLOR_BG_LIGHT = _ColorProxy('bg_light')
-COLOR_TEXT = _ColorProxy('text')
-COLOR_TEXT_DIM = _ColorProxy('text_dim')
-COLOR_BORDER = _ColorProxy('border')
-COLOR_DEFAULT_CARD = _ColorProxy('default_card')
-
 CRITICAL_THRESHOLD = 0.01
 
 # 方向映射：中文显示 ↔ 英文存储
@@ -248,51 +201,6 @@ DIR_LABELS = {'below': '跌破', 'above': '涨破', 'both': '双向'}
 DIR_VALUES = {'跌破': 'below', '涨破': 'above', '双向': 'both'}
 PCT_DIR_LABELS = {'below': '跌', 'above': '涨', 'both': '双向'}
 PCT_DIR_VALUES = {'跌': 'below', '涨': 'above', '双向': 'both'}
-
-
-def check_pct_alert(change_pct, target_pct, pct_dir):
-    """单日涨跌幅预警的唯一判定入口（QuoteWorker 与 QuoteCard 共用）。
-
-    口径约定：用户填正数 3 表示「3%」，方向由 pct_dir 决定 ——
-      below = 跌幅达到、above = 涨幅达到、both = 涨跌任一达到。
-
-    返回 (是否触发, 方向中文)。
-
-    为什么要有这个函数：原先判定逻辑在 _check_pct_alert 与 QuoteCard.set_data
-    里各写了一遍，且 below 分支写成 `change_pct <= target_pct`（没取负），
-    用户填 3 时 `change_pct <= 3` 连「涨 1%」都会命中 —— 误触发。
-    抽成单一入口后口径只有一处，不会再分叉。
-    """
-    if change_pct is None or target_pct is None:
-        return False, ''
-    abs_target = abs(target_pct)
-    if pct_dir == 'below':
-        if change_pct <= -abs_target:          # 跌幅达到阈值（填正数 3 表示跌 3%）
-            return True, '跌'
-    elif pct_dir == 'above':
-        if change_pct >= abs_target:           # 涨幅达到阈值
-            return True, '涨'
-    elif abs(change_pct) >= abs_target:        # both/未知：涨跌任一达到
-        return True, '涨' if change_pct >= 0 else '跌'
-    return False, ''
-
-
-def check_price_alert(price, target, direction):
-    """目标价预警的唯一判定入口（QuoteWorker 与 QuoteCard 共用）。
-
-    方向约定：below=跌破, above=涨破, both=双向。
-    返回 (是否触发, 方向中文)。
-
-    原先 _check_alert 与 QuoteCard.set_data 里各写一遍 `price <= target` 判定，
-    两处口径可能再次分叉；抽成单一入口后判定逻辑只有一处。
-    """
-    if price is None or target is None:
-        return False, ''
-    if direction in ('below', 'both') and price <= target:
-        return True, DIR_LABELS.get('below', '跌破')
-    if direction in ('above', 'both') and price >= target:
-        return True, DIR_LABELS.get('above', '涨破')
-    return False, ''
 
 
 # ============================================================
@@ -453,7 +361,7 @@ def load_config():
         bundled = os.path.join(_resource_dir(), 'scripts', 'watchlist_config.json')
         if os.path.exists(bundled):
             try:
-                with open(bundled, 'r', encoding='utf-8-sig') as src:
+                with open(bundled, encoding='utf-8-sig') as src:
                     data = json.load(src)
                 with open(CONFIG_FILE, 'w', encoding='utf-8-sig') as dst:
                     json.dump(data, dst, ensure_ascii=False, indent=2)
@@ -462,7 +370,7 @@ def load_config():
                 print(f'[Config] 释放默认配置失败: {e}')
 
     try:
-        with open(CONFIG_FILE, 'r', encoding='utf-8-sig') as f:
+        with open(CONFIG_FILE, encoding='utf-8-sig') as f:
             raw_config = json.load(f)
         config = normalize_config(raw_config)
         # 旧版明文凭证 → DPAPI 密文迁移（幂等；有变更才落盘一次）
@@ -513,6 +421,70 @@ def save_config(config):
         return False
 
 
+# K 线预取并发上限：免费接口对同一 IP 有频率限制，4 路足够覆盖几十只自选股；
+# 使用全局守护线程池，批次超时后释放旗标，卡死任务不会叠加线程或阻止退出。
+KLINE_FETCH_WORKERS = 4
+KLINE_FETCH_TIMEOUT = 20
+_kline_queue = queue.Queue(maxsize=KLINE_FETCH_WORKERS * 4)
+_kline_workers_started = False
+_kline_workers_lock = threading.Lock()
+
+
+def _kline_worker():
+    while True:
+        owner, fetch_one, task, label, cancelled, finish_one = _kline_queue.get()
+        try:
+            if cancelled.is_set():
+                continue
+            try:
+                cache_key, klines = fetch_one(*task)
+                if klines and not cancelled.is_set():
+                    owner._kline_put(cache_key, klines)
+            except Exception as e:
+                print(f'[Kline {label}] {task} failed: {e}')
+        finally:
+            finish_one()
+            _kline_queue.task_done()
+
+
+def _ensure_kline_workers():
+    global _kline_workers_started
+    with _kline_workers_lock:
+        if _kline_workers_started:
+            return
+        for i in range(KLINE_FETCH_WORKERS):
+            threading.Thread(target=_kline_worker, daemon=True,
+                             name=f'kline-worker-{i}').start()
+        _kline_workers_started = True
+
+
+def _normalize_quote_ts(value):
+    """把行情时间戳归一为合法的 Unix 秒；0/负数/毫秒/越界/非数字返回 None。
+
+    上游时间戳脏值时若直接交给 datetime.fromtimestamp()，Windows 上会抛
+    OSError/ValueError 并打死取数线程；这里统一收口成「无时间戳」。
+    """
+    ts = _finite_float(value)
+    if ts is None or ts <= 0:
+        return None
+    if ts > 100_000_000_000:          # 毫秒时间戳
+        ts /= 1000
+    if not (0 < ts < 10_000_000_000):
+        return None
+    return ts
+
+
+def _format_quote_update(quote_ts, fallback):
+    """行情事件时间 → 本地 HH:MM:SS；时间戳缺失/越界时退回 fallback。"""
+    ts = _normalize_quote_ts(quote_ts)
+    if ts is None:
+        return fallback
+    try:
+        return datetime.datetime.fromtimestamp(ts).strftime('%H:%M:%S')
+    except (OSError, OverflowError, ValueError):
+        return fallback
+
+
 # ============================================================
 # 后台数据拉取线程
 # ============================================================
@@ -549,17 +521,21 @@ class QuoteWorker(QThread):
             self.alert_latches.clear()
 
     def _kline_get(self, key):
-        """线程安全地读 K 线缓存（返回 (timestamp, klines) 或 None）"""
+        """线程安全地读 K 线缓存（返回 (timestamp, klines) 或 None）；命中即刷新 LRU"""
         with self._kline_lock:
-            return self.kline_cache.get(key)
+            entry = self.kline_cache.get(key)
+            if entry is not None:
+                self.kline_cache.pop(key, None)
+                self.kline_cache[key] = entry
+            return entry
 
     def _kline_put(self, key, klines):
-        """线程安全地写 K 线缓存，并做无界增长防护（超过上限淘汰最久未访问）"""
+        """线程安全地写 K 线缓存；LRU 上限 600 条，淘汰最久未访问的键（O(1)）"""
         with self._kline_lock:
+            self.kline_cache.pop(key, None)       # 重新插入 → 移到末尾（最近使用）
             self.kline_cache[key] = (time.time(), klines)
-            if len(self.kline_cache) > 600:
-                oldest = min(self.kline_cache, key=lambda k: self.kline_cache[k][0])
-                self.kline_cache.pop(oldest, None)
+            while len(self.kline_cache) > 600:
+                self.kline_cache.pop(next(iter(self.kline_cache)))
 
     def stop(self):
         self.running = False
@@ -678,11 +654,8 @@ class QuoteWorker(QThread):
                 market_live = us_data_window if is_us else a_trading_time
                 stale = not market_live or quote_is_stale(
                     q, max_age=alpaca_history.SNAPSHOT_QUOTE_MAX_AGE if is_us else 90)
-                quote_ts = _finite_float(q.get('quote_ts'))
-                quote_update = (
-                    datetime.datetime.fromtimestamp(quote_ts).strftime('%H:%M:%S')
-                    if quote_ts is not None else now_str
-                )
+                quote_ts = _normalize_quote_ts(q.get('quote_ts'))
+                quote_update = _format_quote_update(quote_ts, now_str)
                 if not stale:
                     if is_us:
                         us_fresh_success = True
@@ -695,11 +668,6 @@ class QuoteWorker(QThread):
                     for side in ('below', 'above'):
                         self.alert_latches.discard((code, 'price', side))
                         self.alert_latches.discard((code, 'pct', side))
-
-                # 部分接口会在行情里附带 K 线，直接预填缓存供悬停即时显示
-                klines = q.get('klines', [])
-                if klines:
-                    self._kline_put(code, klines)
 
                 payload = {
                     'name': name,
@@ -715,7 +683,6 @@ class QuoteWorker(QThread):
                     'note': note,
                     'last_update': quote_update,
                     'stale': stale,
-                    'klines': klines,
                 }
                 self.quote_updated.emit(payload)
 
@@ -798,8 +765,7 @@ class QuoteWorker(QThread):
 
             self.batch_done.emit(now_str)
             if fresh_count:
-                latest_update = datetime.datetime.fromtimestamp(
-                    latest_quote_ts).strftime('%H:%M:%S')
+                latest_update = _format_quote_update(latest_quote_ts, now_str)
                 self.batch_updated.emit(latest_update, fresh_count)
             try:
                 self.source_health_changed.emit(get_source_health())
@@ -925,9 +891,10 @@ class QuoteWorker(QThread):
                 [(code,) for code in codes],
                 lambda code: (
                     code,
-                    # 缓存键用配置里的原样代码（卡片按它取），请求用归一化后的代码
+                    # 缓存键用配置里的原样代码（卡片按它取），请求用归一化后的代码；
+                    # 取 1000 根（Alpaca 上限）覆盖完整日盘/夜盘时段，由 get_kline 按交易日裁剪
                     alpaca_history.get_kline(
-                        normalize_us_symbol(code) or code, '1min', 60),
+                        normalize_us_symbol(code) or code, '1min', 1000),
                 ),
                 '美股分时',
             )
@@ -978,771 +945,6 @@ class QuoteWorker(QThread):
 
 
 # ============================================================
-# K线悬浮图（鼠标悬停显示1分钟K线）
-# ============================================================
-KLINE_SIZES = {
-    'small':  (320, 180),   # 小（默认）
-    'medium': (640, 360),   # 中（长宽各×2）
-    'large':  (960, 540),   # 大（长宽各×3）
-}
-
-# K 线预取并发上限：免费接口对同一 IP 有频率限制，4 路足够覆盖几十只自选股；
-# 使用全局守护线程池，批次超时后释放旗标，卡死任务不会叠加线程或阻止退出。
-KLINE_FETCH_WORKERS = 4
-KLINE_FETCH_TIMEOUT = 20
-_kline_queue = queue.Queue(maxsize=KLINE_FETCH_WORKERS * 4)
-_kline_workers_started = False
-_kline_workers_lock = threading.Lock()
-
-
-def _kline_worker():
-    while True:
-        owner, fetch_one, task, label, cancelled, finish_one = _kline_queue.get()
-        try:
-            if cancelled.is_set():
-                continue
-            try:
-                cache_key, klines = fetch_one(*task)
-                if klines and not cancelled.is_set():
-                    owner._kline_put(cache_key, klines)
-            except Exception as e:
-                print(f'[Kline {label}] {task} failed: {e}')
-        finally:
-            finish_one()
-            _kline_queue.task_done()
-
-
-def _ensure_kline_workers():
-    global _kline_workers_started
-    with _kline_workers_lock:
-        if _kline_workers_started:
-            return
-        for i in range(KLINE_FETCH_WORKERS):
-            threading.Thread(target=_kline_worker, daemon=True,
-                             name=f'kline-worker-{i}').start()
-        _kline_workers_started = True
-
-
-def compute_kline_axis(high, low, close, decimals):
-    """计算 K 线纵轴：按 tick 整数倍取步长，等分 5 段。
-
-    参数:
-      high/low: 当前可见K线的最高价/最低价
-      close:    最新收盘价，用于决定余量留在上方还是下方
-      decimals: 价格小数位（股票/指数 2，基金/ETF 3）
-
-    返回:
-      (axis_min, axis_max, labels, divisions)
-      labels 从上到下共 divisions+1 个刻度文本；divisions 为实际显示的份数。
-      整行都没有K线的空行会被剔除，剩余行重新占满绘图高度（5份 → 4份…）。
-
-    规则:
-      1. 步长向上取整到 1 个最小变动单位（股票 1 分、基金 0.1 分），
-         保证每条网格线的值都落在整数分上；
-      2. 5 段总跨度与真实波幅的差额（不足 5 个 tick）整块留在上方或下方：
-         当前价靠近上沿 → 空在上方，靠近下沿 → 空在下方，给走势留预判空间；
-      3. 若某一整行完全没有K线，该行不显示，显示份数相应减少。
-    """
-    tick = 10 ** (-decimals)
-    data_lo = math.floor(low / tick)
-    data_hi = math.ceil(high / tick)
-    span_ticks = data_hi - data_lo
-    try:
-        close = float(close)
-    except (TypeError, ValueError):
-        close = (low + high) / 2
-
-    if span_ticks <= 0:
-        # 平盘/只有一根K线：固定 1 tick 步长，把价格放在中间，避免贴边
-        step_ticks = 1
-        bottom_tick = data_lo - 2
-        top_tick = bottom_tick + step_ticks * 5
-        divisions = 5
-        axis_min = bottom_tick * tick
-        axis_max = top_tick * tick
-        labels = [f'{((top_tick - step_ticks * i) * tick):.{decimals}f}'
-                  for i in range(divisions + 1)]
-        return axis_min, axis_max, labels, divisions
-
-    step_ticks = max(1, math.ceil(span_ticks / 5))
-    if close >= (low + high) / 2:
-        bottom_tick = data_lo
-        top_tick = data_lo + step_ticks * 5
-    else:
-        top_tick = data_hi
-        bottom_tick = data_hi - step_ticks * 5
-
-    # 5等分定位不变；整行都落在真实价格区间之外（该行没有任何K线）时，
-    # 该行不再显示：把上下边界收缩到真正有K线的行，剩余行重新占满绘图区。
-    # 例如原来 5 份里有 1 份全空 → 实际显示 4 份；波动更小则继续减少。
-    # 注意：K线只是擦到行的边界不算占用该行，否则贴着最低/最高价的那一行
-    # 会被误判为有数据，看起来整行空白却仍显示。
-    occupied = []
-    for i in range(5):
-        upper_tick = top_tick - step_ticks * i
-        lower_tick = upper_tick - step_ticks
-        if lower_tick >= data_hi or upper_tick <= data_lo:
-            continue    # 整行在最高价之上 / 最低价之下 → 空行，丢弃
-        occupied.append(i)
-    if not occupied:
-        # 极端情况（如平盘）：所有行内部都没有K线，保留包含当前价的那一行
-        close_tick = int(round(close / tick))
-        for i in range(5):
-            upper_tick = top_tick - step_ticks * i
-            lower_tick = upper_tick - step_ticks
-            if lower_tick <= close_tick <= upper_tick:
-                occupied = [i]
-                break
-        else:
-            occupied = [2]
-    first, last = occupied[0], occupied[-1]
-    display_top = top_tick - step_ticks * first
-    display_bottom = top_tick - step_ticks * (last + 1)
-    divisions = max(1, int(round((display_top - display_bottom) / step_ticks)))
-
-    axis_min = display_bottom * tick
-    axis_max = display_top * tick
-    labels = [f'{((display_top - step_ticks * i) * tick):.{decimals}f}'
-              for i in range(divisions + 1)]
-    return axis_min, axis_max, labels, divisions
-
-
-# ============================================================
-# 屏幕颜色采样检测器
-# ============================================================
-class _ScreenColorDetector:
-    """采样软件窗口周围桌面区域的像素亮度，判断深浅"""
-
-    def __init__(self, window):
-        self.window = window
-
-    def detect(self):
-        """返回 'dark' 或 'light'"""
-        try:
-            import random
-            screen = self.window.screen()
-            if not screen:
-                return 'dark'
-            geo = screen.geometry()
-            pixmap = screen.grabWindow(0, geo.x(), geo.y(), geo.width(), geo.height())
-            img = pixmap.toImage()
-            win_geo = self.window.geometry()
-            samples = []
-            for _ in range(200):
-                side = random.choice(['top', 'bottom', 'left', 'right'])
-                if side == 'top':
-                    x = random.randint(win_geo.left(), max(win_geo.left(), win_geo.right()))
-                    y = random.randint(max(0, win_geo.top() - 30), max(0, win_geo.top() - 5))
-                elif side == 'bottom':
-                    x = random.randint(win_geo.left(), max(win_geo.left(), win_geo.right()))
-                    y = random.randint(win_geo.bottom() + 5, min(geo.height(), win_geo.bottom() + 30))
-                elif side == 'left':
-                    x = random.randint(max(0, win_geo.left() - 30), max(0, win_geo.left() - 5))
-                    y = random.randint(win_geo.top(), max(win_geo.top(), win_geo.bottom()))
-                else:
-                    x = random.randint(win_geo.right() + 5, min(geo.width(), win_geo.right() + 30))
-                    y = random.randint(win_geo.top(), max(win_geo.top(), win_geo.bottom()))
-                if 0 <= x < img.width() and 0 <= y < img.height():
-                    pixel = img.pixelColor(x, y)
-                    samples.append(pixel.lightness())
-            if not samples:
-                return 'dark'
-            avg = sum(samples) / len(samples)
-            return 'light' if avg > 128 else 'dark'
-        except Exception:
-            return 'dark'
-
-
-# ============================================================
-# K线悬浮图
-# ============================================================
-class KlineTooltip(QWidget):
-    """K线悬浮图窗口（无边框、置顶、可接收鼠标）
-
-    鼠标交互（为什么不再穿透）：
-      图为大尺寸时会大面积悬在悬浮窗外的桌面上，穿透状态下用户对着图
-      双击时点击落到桌面，应用毫无反应 —— 即"双击关不掉"的根源。
-      改为可接收鼠标后：
-        - 双击图 = 双击悬浮窗，关闭整个应用（走主窗口 closeEvent 完整清理）
-        - 鼠标移出图 → 自动隐藏（与卡片悬停行为衔接）
-        - 单击不做任何事（不抢焦点，不改变显示状态）
-    """
-
-    def __init__(self, size_key='small', main_window=None):
-        super().__init__()
-        self.setWindowFlags(
-            Qt.FramelessWindowHint
-            | Qt.WindowStaysOnTopHint
-            | Qt.Tool
-            | Qt.WindowDoesNotAcceptFocus   # 点击图时不抢主窗口焦点
-        )
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        # 主窗口引用用于双击关闭；下划线前缀，避免被外部遍历
-        self._main_window = main_window
-        w, h = KLINE_SIZES.get(size_key, KLINE_SIZES['small'])
-        self.setFixedSize(w, h)
-
-        self.code = ''
-        self.name = ''
-        self.klines = []
-        self.period = '1min'
-        self.ref_close = None
-
-    def mouseDoubleClickEvent(self, event):
-        """双击K线图 = 关闭整个应用（与双击悬浮窗本体等效）"""
-        if event.button() == Qt.LeftButton and self._main_window is not None:
-            event.accept()
-            self._main_window.close()
-        else:
-            super().mouseDoubleClickEvent(event)
-
-    def leaveEvent(self, event):
-        """鼠标离开K线图: 自动隐藏"""
-        self.hide()
-        super().leaveEvent(event)
-
-    def set_data(self, code, name, klines, ref_close=None, period='1min'):
-        self.code = code
-        self.name = name
-        self.klines = klines
-        self.ref_close = ref_close
-        self.period = period
-        self.update()
-
-    def _price_fmt(self, price):
-        """根据代码返回格式化后的价格字符串（统一走 price_alert 口径）。"""
-        return format_price(self.code, price)
-
-    def _change_pct(self):
-        """涨跌幅相对基准价，而不是首根开盘价。
-
-        分时优先用行情里的昨收；日K/周K用上一根收盘；都缺失时才退回首根开盘，
-        避免把「今天开盘以来涨幅」误当成「相对昨收涨跌幅」。
-        """
-        if not self.klines:
-            return 0.0
-        last_close = self.klines[-1].get('close')
-        reference = None
-        if self.period == '1min':
-            reference = self.ref_close
-        if reference is None and len(self.klines) > 1:
-            reference = self.klines[-2].get('close')
-        if reference is None:
-            reference = self.klines[0].get('open')
-        try:
-            reference = float(reference)
-            last_close = float(last_close)
-        except (TypeError, ValueError):
-            return 0.0
-        if reference <= 0 or not math.isfinite(reference) or not math.isfinite(last_close):
-            return 0.0
-        return (last_close - reference) / reference * 100
-
-    @property
-    def size_key(self):
-        w, h = self.width(), self.height()
-        for key, (sw, sh) in KLINE_SIZES.items():
-            if w == sw and h == sh:
-                return key
-        return 'small' 
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-
-        # 背景
-        bg_color = QColor(get_color('bg'))
-        bg_color.setAlpha(245)
-        p.setBrush(QBrush(bg_color))
-        p.setPen(QPen(QColor(get_color('border')), 1))
-        p.drawRoundedRect(0, 0, self.width(), self.height(), 8, 8)
-
-        if not self.klines:
-            p.setPen(QColor(get_color('text_dim')))
-            p.setFont(QFont('Microsoft YaHei UI', 9))
-            p.drawText(self.rect(), Qt.AlignCenter, '暂无K线数据')
-            p.end()
-            return
-
-        # 标题: 名称 + 代码 + 最新价
-        last = self.klines[-1]
-        p.setPen(QColor(get_color('text')))
-        p.setFont(QFont('Microsoft YaHei UI', 9, QFont.Bold))
-        title = f'{self.name}  {self.code}  {self._price_fmt(last["close"])}'
-        p.drawText(10, 16, title)
-
-        # 涨跌幅相对昨收/上一根收盘（见 _change_pct），不再用首根开盘价。
-        pct = self._change_pct()
-        pct_color = QColor(COLOR_UP) if pct >= 0 else QColor(COLOR_DOWN)
-        pct_str = f'{pct:+.2f}%'
-        p.setPen(pct_color)
-        fm = p.fontMetrics()
-        title_w = fm.horizontalAdvance(title)
-        p.drawText(10 + title_w + 8, 16, pct_str)
-
-        # K线绘制区域
-        x0, y0 = 10, 26
-        w = self.width() - 20
-        h = self.height() - 42
-
-        # 价格范围：纵轴上下界取当前可见K线的最高价/最低价
-        max_price = max(k['high'] for k in self.klines)
-        min_price = min(k['low'] for k in self.klines)
-
-        # 纵轴刻度：步长取「整数分」并等分 5 段，余量按当前价位置留上/下。
-        # 股票/指数按 1 分对齐，基金/ETF 按 0.1 分对齐（见 compute_kline_axis）。
-        # divisions 为最终显示的份数：整行无K线的空行已被剔除并重新占满高度。
-        decimals = price_decimals(self.code)
-        axis_min, axis_max, axis_labels, divisions = compute_kline_axis(
-            max_price, min_price, self.klines[-1].get('close'), decimals)
-        price_range = axis_max - axis_min
-
-        # 刻度文字放右侧独立列，避免压在蜡烛上；先测量最宽标签再让出空间，
-        # 保证 small(320px) 窗口下 K 线仍有足够绘制宽度。
-        p.setFont(QFont('Microsoft YaHei UI', 7))
-        fm = p.fontMetrics()
-        label_w = max(fm.horizontalAdvance(t) for t in axis_labels) + 4
-        chart_w = max(10, w - label_w - 4)
-
-        n = len(self.klines)
-        # 浮点步长全量压缩：分时已是当天全量数据(~240根)，原先固定
-        # 2px蜡烛+1px间隔在 small(320px) 宽度下只能画 ~100 根，画不下全天。
-        # 改为步长 = 绘制区宽 / n 自适应，蜡烛宽度最小压到 1px；
-        # 少量数据（日K/周K 60根）时步长变大，蜡烛自动变宽，行为与原先一致
-        step = chart_w / n if n else 1.0
-        bar_w = max(1, int(step) - 1)
-
-        def price_to_y(price):
-            return y0 + h - (price - axis_min) / price_range * h
-
-        # 横向网格线先画、垫在K线下方：浅色虚线，不遮挡蜡烛主体。
-        # 空行已在 compute_kline_axis 中剔除，这里按最终份数等分绘图高度。
-        grid_color = QColor(get_color('text_dim'))
-        grid_color.setAlpha(90)
-        p.setPen(QPen(grid_color, 1, Qt.DashLine))
-        for i in range(divisions + 1):
-            gy = int(round(y0 + h * i / divisions))
-            p.drawLine(x0, gy, x0 + chart_w, gy)
-
-        # 画K线
-        for i, k in enumerate(self.klines):
-            x = x0 + int(i * step)          # 浮点步长取整落位，保证最后
-            open_y = price_to_y(k['open'])   # 一根不越出右边界
-            close_y = price_to_y(k['close'])
-            high_y = price_to_y(k['high'])
-            low_y = price_to_y(k['low'])
-
-            if k['close'] >= k['open']:
-                color = QColor(COLOR_UP)   # 红涨
-            else:
-                color = QColor(COLOR_DOWN)  # 绿跌
-
-            p.setPen(QPen(color, 1))
-            # 影线
-            cx = x + bar_w // 2
-            p.drawLine(cx, int(high_y), cx, int(low_y))
-            # 实体
-            body_top = int(min(open_y, close_y))
-            body_h = max(1, int(abs(close_y - open_y)))
-            p.setBrush(QBrush(color))
-            p.drawRect(x, body_top, bar_w, body_h)
-
-        # 纵轴刻度值（右侧）：顶部标签贴线下方、底部标签贴线上方，
-        # 避免与标题行、底部时间行重叠；中间标签垂直居中于网格线。
-        p.setPen(QColor(get_color('text_dim')))
-        line_h = fm.height()
-        label_x = x0 + chart_w + 4
-        for i, text in enumerate(axis_labels):
-            gy = y0 + h * i / divisions
-            if i == 0:
-                top = gy + 1
-            elif i == divisions:
-                top = gy - line_h - 1
-            else:
-                top = gy - line_h / 2
-            p.drawText(QRect(int(label_x), int(top), label_w, line_h),
-                       Qt.AlignRight | Qt.AlignVCenter, text)
-
-        # 时间标注
-        if n > 0:
-            p.drawText(x0, self.height() - 6, self.klines[0]['time'])
-            last_time = self.klines[-1]['time']
-            tw = p.fontMetrics().horizontalAdvance(last_time)
-            p.drawText(self.width() - 10 - tw, self.height() - 6, last_time)
-
-        p.end()
-
-
-# ============================================================
-# 行情卡片 Widget（1/3 宽度紧凑版）
-# ============================================================
-# 卡片单行的硬需求宽度：name 70 + market 16 + price 70 + change 52 + time 40
-#   + 4 段间距 16 + 卡片左右边距 8 = 272。
-# 窗口要再让出 12 外边距 + 4 容器边框 + 4 列表边距 ≈ 292 才放得下时间列。
-# 窗口最小仍是 200：放不下时由 _apply_time_column_visibility 整列隐藏。
-CARD_TIME_MIN_WINDOW_WIDTH = 292
-
-
-class QuoteCard(QFrame):
-    """紧凑行情卡片（窗口宽度 1/3）
-
-    颜色规则：
-      - 默认：深色背景
-      - 触发预警（目标价 or 涨跌幅）：绿色稳定显示
-    """
-
-    def __init__(self, code, name, parent=None):
-        super().__init__(parent)
-        self.code = code
-        self.name = name
-        self._triggered = False
-        self._stale = False
-
-        self.setObjectName('quoteCard')
-        self.setFixedHeight(24)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 1, 4, 1)
-        layout.setSpacing(4)
-
-        # 名称（截断显示 + 悬停显示完整）
-        self.name_label = QLabel(name)
-        self.name_label.setFixedWidth(70)
-        self.name_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.name_label.setStyleSheet(
-            f'color: {get_color("text")}; font-size: 10px; font-weight: 600;'
-        )
-        self._update_name_elided()
-        layout.addWidget(self.name_label)
-
-        # 市场标签
-        self.market_label = QLabel('')
-        self.market_label.setFixedWidth(16)
-        self.market_label.setAlignment(Qt.AlignCenter)
-        self.market_label.setStyleSheet(
-            f'color: {get_color("text_dim")}; font-size: 8px;'
-            f'border: 1px solid {get_color("border")}; border-radius: 2px;'
-        )
-        layout.addWidget(self.market_label)
-
-        # 价格（固定宽度 + 右对齐）
-        self.price_label = QLabel('--')
-        self.price_label.setFixedWidth(70)
-        self.price_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.price_label.setStyleSheet(
-            f'color: {get_color("text")}; font-size: 12px; font-weight: 700;'
-        )
-        layout.addWidget(self.price_label)
-
-        # 涨跌幅（固定宽度 + 右对齐）
-        self.change_label = QLabel('')
-        self.change_label.setFixedWidth(52)
-        self.change_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.change_label.setStyleSheet(
-            f'color: {COLOR_FLAT}; font-size: 10px; font-weight: 600;'
-        )
-        layout.addWidget(self.change_label)
-
-        # 弹性占位：把更新时间顶到卡片右缘。这里原先是个恒空的 status_label
-        # （预警只以绿底表达、不显示文字），标签本身只剩布局职责，改用显式 stretch。
-        layout.addStretch(1)
-
-        # 更新时间（HH:MM；秒留给底栏和 tooltip，这里 48px 会让单行放不下）
-        self.time_label = QLabel('')
-        self.time_label.setFixedWidth(40)
-        self.time_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.time_label.setStyleSheet(f'color: {get_color("text_dim")}; font-size: 8px;')
-        layout.addWidget(self.time_label)
-
-        self._apply_default_style()
-
-        # K线悬浮图: hover防抖定时器（用QTimer实例，便于stop）
-        self._hover_timer = QTimer(self)
-        self._hover_timer.setSingleShot(True)
-        self._hover_timer.timeout.connect(self._request_kline)
-        self.setMouseTracking(True)
-        # 不在构造时常驻开启 WA_Hover（持续产生 hover 事件有开销），
-        # 改为进入卡片时开启、离开时关闭（见 enterEvent/leaveEvent）。
-        # 周期按钮自身的 WA_Hover 保留，用于 hover 切换 K 线周期。
-
-        # K线周期切换按钮（浮动在卡片右侧内容上方，不占布局空间）
-        self._period_buttons = {}
-        self._period_active = '1min'
-        for period, text in [('1min', '分时'), ('daily', '日K'), ('weekly', '周K')]:
-            btn = QLabel(text, self)
-            btn.setFixedHeight(14)
-            btn.setFixedWidth(28)
-            btn.setAlignment(Qt.AlignCenter)
-            btn.setStyleSheet(self._period_btn_style(period == '1min'))
-            btn.setAttribute(Qt.WA_Hover, True)
-            btn.setMouseTracking(True)
-            btn.installEventFilter(self)
-            btn.setVisible(False)
-            self._period_buttons[period] = btn
-
-    def _period_btn_style(self, active):
-        """周期按钮样式: active=当前选中(高亮) / inactive=普通"""
-        if active:
-            return (f'color: {COLOR_DOWN}; font-size: 8px; font-weight: 600;'
-                    f'background: {get_color("border")};'
-                    f'border: 1px solid {COLOR_DOWN}; border-radius: 2px;')
-        return (f'color: {get_color("text")}; font-size: 8px;'
-                f'background: {get_color("bg_light")};'
-                f'border: 1px solid {get_color("border")}; border-radius: 2px;')
-
-    def _show_period_buttons(self):
-        """定位并显示周期切换按钮（浮在卡片左侧名称之后，不额外占地方）"""
-        self._period_active = '1min'
-        # 起始位置：名称(70) + 市场(16) + 边距(4+4) 之后
-        x = 4 + 70 + 4 + 16 + 4
-        for period in ['1min', 'daily', 'weekly']:
-            btn = self._period_buttons[period]
-            btn.setStyleSheet(self._period_btn_style(period == '1min'))
-            btn.move(x, 5)
-            btn.raise_()
-            btn.setVisible(True)
-            x += 30
-
-    def enterEvent(self, event):
-        """鼠标进入卡片: 300ms防抖后请求K线，并显示周期按钮"""
-        # 进入时才开启 WA_Hover，减少非悬停态下的 hover 事件处理开销
-        self.setAttribute(Qt.WA_Hover, True)
-        self._hover_timer.start(300)
-        self._show_period_buttons()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        """鼠标离开卡片: 取消请求并隐藏K线图和按钮
-
-        特例: 光标已移入K线悬浮图矩形内时保持图显示 —— 否则图会在鼠标
-        移向它的瞬间随本事件消失，"双击K线图关闭应用"永远点不到。
-        鼠标离开图时由 KlineTooltip.leaveEvent 自行隐藏。
-        """
-        # 离开时关闭 WA_Hover，hover 开销只在悬停期间承担
-        self.setAttribute(Qt.WA_Hover, False)
-        self._hover_timer.stop()
-        for btn in self._period_buttons.values():
-            btn.setVisible(False)
-        win = self.window()
-        tip = getattr(win, '_kline_tooltip', None)
-        if tip is not None and tip.isVisible() \
-                and tip.frameGeometry().contains(QCursor.pos()):
-            pass    # 光标进入K线图区域，图保持显示
-        elif hasattr(win, 'hide_kline_tooltip'):
-            win.hide_kline_tooltip()
-        super().leaveEvent(event)
-
-    def eventFilter(self, obj, event):
-        """处理周期按钮的 hover: 指向哪个按钮就切换到对应周期K线"""
-        from PySide6.QtCore import QEvent
-        if event.type() == QEvent.HoverEnter:
-            for period, btn in self._period_buttons.items():
-                if obj == btn:
-                    self._period_active = period
-                    for p, b in self._period_buttons.items():
-                        b.setStyleSheet(self._period_btn_style(p == period))
-                    self._request_kline_with_period(period)
-                    return True
-        elif event.type() == QEvent.HoverLeave:
-            for btn in self._period_buttons.values():
-                if obj == btn:
-                    # 离开按钮时保持当前 active 高亮
-                    for p, b in self._period_buttons.items():
-                        b.setStyleSheet(self._period_btn_style(p == self._period_active))
-                    return True
-        return super().eventFilter(obj, event)
-
-    def _request_kline(self):
-        """请求该股票的分时K线（默认1分钟）"""
-        win = self.window()
-        if hasattr(win, 'show_kline_for_card'):
-            win.show_kline_for_card(self.code, self.name, QCursor.pos(), '1min')
-
-    def _request_kline_with_period(self, period):
-        """请求对应周期的K线（从缓存取，零延迟）"""
-        win = self.window()
-        if hasattr(win, 'show_kline_for_card'):
-            win.show_kline_for_card(self.code, self.name, QCursor.pos(), period)
-
-    def _update_name_elided(self):
-        """截断长名称显示"""
-        from PySide6.QtGui import QFontMetrics
-        fm = QFontMetrics(self.name_label.font())
-        elided = fm.elidedText(self.name, Qt.ElideRight, self.name_label.width() - 4)
-        self.name_label.setText(elided)
-
-    def _apply_default_style(self):
-        self._triggered = False
-        self.setStyleSheet(
-            f'#quoteCard {{'
-            f'  background: {get_color("default_card")};'
-            f'  border: 1px solid {get_color("border")};'
-            f'  border-radius: 6px;'
-            f'}}'
-            f'QLabel {{ background: transparent; color: {get_color("text")}; }}'
-        )
-        self.update()
-
-    def _apply_triggered_style(self):
-        self._triggered = True
-        # 触发态背景/边框统一由 paintEvent 绘制，这里不再设置背景色与边框，
-        # 避免「样式表背景」与「paintEvent 重绘」双重绘制导致覆盖/闪烁。
-        # 仅保留标签文字色（黑）的样式。
-        self.setStyleSheet(
-            f'#quoteCard {{ border: none; }}'
-            f'QLabel {{ background: transparent; color: #000000; }}'
-        )
-        self.update()
-
-    def paintEvent(self, event):
-        """重写paintEvent确保触发时整个卡片背景完全覆盖"""
-        if self._triggered:
-            from PySide6.QtGui import QPainter, QColor, QPen, QBrush
-            from PySide6.QtCore import QRectF
-            p = QPainter(self)
-            p.setRenderHint(QPainter.Antialiasing)
-            rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-            # 填充背景
-            p.setBrush(QBrush(QColor(COLOR_TRIGGERED)))
-            p.setPen(Qt.NoPen)
-            p.drawRoundedRect(rect, 6, 6)
-            # 白色边框
-            p.setPen(QPen(QColor('#ffffff'), 2))
-            p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(rect, 6, 6)
-            p.end()
-        super().paintEvent(event)
-
-    def set_data(self, data):
-        price = data.get('price')
-        change_pct = data.get('change_pct')
-        target = data.get('target')
-        direction = data.get('direction', 'below')
-        target_pct = data.get('target_pct')
-        pct_dir = data.get('pct_dir', 'below')
-        position = data.get('position', '')
-        note = data.get('note', '')
-        last_update = data.get('last_update', '')
-        name = data.get('name', self.name)
-
-        # 更新名称（如有变化）
-        if name != self.name:
-            self.name = name
-            self._update_name_elided()
-
-        # 货币符号：A股显示人民币，美股显示美元
-        currency_symbol = '$' if is_us_symbol(self.code) else '¥'
-
-        if price is not None:
-            self.price_label.setText(f'{currency_symbol}{format_price(self.code, price)}')
-        else:
-            self.price_label.setText('--')
-
-        # 涨跌幅
-        if change_pct is not None:
-            color = COLOR_UP if change_pct > 0 else (COLOR_DOWN if change_pct < 0 else COLOR_FLAT)
-            sign = '+' if change_pct > 0 else ''
-            self.change_label.setText(f'{sign}{change_pct:.2f}%')
-            self.change_label.setStyleSheet(
-                f'color: {color}; font-size: 10px; font-weight: 600;'
-            )
-        else:
-            self.change_label.setText('')
-
-        # 触发判断：目标价 OR 涨跌幅。触发与否只以卡片绿底表达，不显示预警文字。
-        triggered = False
-        stale = bool(data.get('stale'))
-
-        if not stale and target is not None and price is not None:
-            # 判定口径与 QuoteWorker 共用模块级 check_price_alert，避免两处分叉
-            hit, _ = check_price_alert(price, target, direction)
-            triggered = hit
-
-        if not stale and not triggered and target_pct is not None and change_pct is not None:
-            # 判定口径与 QuoteWorker 共用同一函数，避免两处逻辑再次分叉
-            pct_hit, _ = check_pct_alert(
-                change_pct, target_pct, data.get('pct_dir', 'both')
-            )
-            triggered = pct_hit
-
-        # 只在状态变化时切换样式
-        if triggered and not self._triggered:
-            self._apply_triggered_style()
-        elif not triggered and self._triggered:
-            self._apply_default_style()
-
-        # 市场标签：A股显示「A」，美股显示「US」
-        self.market_label.setText('US' if is_us_symbol(self.code) else 'A')
-        self.market_label.setStyleSheet(
-            f'color: {get_color("text_dim")}; font-size: 9px;'
-            f'border: 1px solid {get_color("border")}; border-radius: 2px;'
-        )
-
-        # 卡片自己的更新时间：之前只读不走，卡片永远没有「上次成功更新」的时间。
-        self._stale = bool(data.get('stale'))
-        stamp = str(last_update or '--')
-        # 单行只有 40px 放时间，秒挤不进去；完整 HH:MM:SS 留在 tooltip 和底栏
-        self.time_label.setText(stamp[:5])
-        self.time_label.setToolTip(
-            ('非交易时段收盘价（不参与预警）' if self._stale
-             else '最近一次成功取数时间') + f'  {stamp}'
-        )
-        if self._stale:
-            self.time_label.setStyleSheet(f'color: {COLOR_FLAT}; font-size: 8px;')
-        else:
-            self.time_label.setStyleSheet(
-                f'color: {get_color("text_dim")}; font-size: 8px;'
-            )
-        self._apply_price_style()
-
-        # position / note 一直只存不显示。卡片名称是截断渲染的，悬停这里同时补全名。
-        lines = [f'{self.name}  {self.code}']
-        if position:
-            lines.append(f'持仓: {position}')
-        if note:
-            lines.append(f'备注: {note}')
-        self.name_label.setToolTip('\n'.join(lines))
-
-    def _apply_price_style(self):
-        """非实时价（收盘价/停止更新）置灰，避免用户把整晚不动的旧价当成实时价。
-
-        主题切换也要走这里，否则换肤会把灰掉的价格刷回正常色。
-        """
-        color = COLOR_FLAT if self._stale else get_color('text')
-        self.price_label.setStyleSheet(
-            f'color: {color}; font-size: 12px; font-weight: 700;'
-        )
-
-    def set_time_visible(self, visible):
-        """窄窗口下整列隐藏更新时间。
-
-        水平滚动条是关掉的，放不下时切掉半截比干净地不显示更糟。
-        """
-        self.time_label.setVisible(bool(visible))
-
-    def _on_theme_changed(self):
-        """主题切换时刷新所有标签颜色"""
-        self.name_label.setStyleSheet(
-            f'color: {get_color("text")}; font-size: 10px; font-weight: 600;'
-        )
-        self._apply_price_style()
-        self.time_label.setStyleSheet(f'color: {get_color("text_dim")}; font-size: 8px;')
-        # 市场标签
-        self.market_label.setStyleSheet(
-            f'color: {get_color("text_dim")}; font-size: 9px;'
-            f'border: 1px solid {get_color("border")}; border-radius: 2px;'
-        )
-        # 重新应用卡片样式
-        if self._triggered:
-            self._apply_triggered_style()
-        else:
-            self._apply_default_style()
-        self._update_name_elided()
-
-
-
-# ============================================================
 # 异步股票代码查询线程（避免网络请求阻塞UI）
 # ============================================================
 def _search_candidates_by_name(text):
@@ -1759,16 +961,74 @@ def _search_candidates_by_name(text):
     return candidates
 
 
+# 仍在运行的解析线程：模块级持有引用直到 finished（对话框关闭后线程还能安全收尾，
+# 既不会访问已销毁的控件，也不会因 QThread 运行中被 GC 而 abort）
+_live_resolve_threads = []
+_live_resolve_lock = threading.Lock()
+
+
+def _track_resolve_thread(th):
+    with _live_resolve_lock:
+        _live_resolve_threads.append(th)
+    th.finished.connect(lambda t=th: _untrack_resolve_thread(t))
+
+
+def _untrack_resolve_thread(th):
+    with _live_resolve_lock:
+        try:
+            _live_resolve_threads.remove(th)
+        except ValueError:
+            pass
+
+
+def _wait_live_resolve_threads(timeout=1.0):
+    deadline = time.monotonic() + max(0.0, timeout)
+    with _live_resolve_lock:
+        pending = list(_live_resolve_threads)
+    for th in pending:
+        remaining_ms = int(max(0.0, deadline - time.monotonic()) * 1000)
+        try:
+            th.wait(max(1, remaining_ms))
+        except RuntimeError:
+            pass
+
+
+def _bump_resolve_generation(dialog, request_key):
+    """使该单元格在途的解析请求全部失效，并取消仍在防抖等待的线程。"""
+    generations = dialog._resolve_generations
+    generations[request_key] = generations.get(request_key, 0) + 1
+    latest_map = getattr(dialog, '_resolve_latest', None)
+    if isinstance(latest_map, dict):
+        latest = latest_map.pop(request_key, None)
+        if latest is not None and hasattr(latest, 'cancel'):
+            latest.cancel()
+
+
 class _StockResolveThread(QThread):
-    """在后台线程查询股票代码，避免阻塞UI事件循环"""
+    """在后台线程查询股票代码，避免阻塞UI事件循环
+
+    debounce > 0 时线程启动后先等待一小段时间：期间同一单元格再次编辑会调用
+    cancel() 立即唤醒并放弃本次查询，避免每次编辑都发一次网络请求。
+    """
     finished_resolve = Signal(list)  # 传递候选列表 [(code, name), ...]
 
-    def __init__(self, input_text):
+    def __init__(self, input_text, debounce=0.0):
         super().__init__()
         self.input_text = input_text
+        self._debounce = max(0.0, float(debounce or 0.0))
+        self._cancelled = threading.Event()
+
+    def cancel(self):
+        self._cancelled.set()
 
     def run(self):
         candidates = []
+        if self._debounce > 0 and self._cancelled.wait(self._debounce):
+            self.finished_resolve.emit([])
+            return
+        if self._cancelled.is_set():
+            self.finished_resolve.emit([])
+            return
         try:
             from price_alert import get_quote_tencent
             text = self.input_text.strip()
@@ -1910,13 +1170,16 @@ class SettingsDialog(QDialog):
     def __init__(self, config, parent=None):
         super().__init__(parent)
         self.config = json.loads(json.dumps(config))
+        self._block_signals = False  # 防止信号循环
+        self._closed = False         # 对话框已关闭：回调不再触碰控件
+        self._resolve_thread = None  # 最近一次异步查询线程引用
+        self._resolve_generations = {}
+        self._resolve_latest = {}    # {request_key: 最新线程}，用于防抖取消
+        self._resolve_threads = []
         self._build_ui()
         self._load_table()
         # 监听代码单元格变化，自动解析名称
         self.table.cellChanged.connect(self._on_code_changed)
-        self._block_signals = False  # 防止信号循环
-        self._resolve_thread = None  # 异步查询线程引用
-        self._resolve_generations = {}
 
     def _build_ui(self):
         self.setWindowTitle('监控设置')
@@ -1997,6 +1260,9 @@ class SettingsDialog(QDialog):
         self.us_enable_check.setChecked(bool(alc_cfg.get('enabled')))
         self.us_enable_check.toggled.connect(self._on_us_enable_toggled)
         top_form.addRow('美股:', self.us_enable_check)
+        self.alpaca_proxy_edit = QLineEdit(str(alc_cfg.get('proxy') or ''))
+        self.alpaca_proxy_edit.setPlaceholderText('127.0.0.1:7890（留空默认；direct 直连）')
+        top_form.addRow('美股代理:', self.alpaca_proxy_edit)
         layout.addWidget(top_box)
 
         # 表格
@@ -2074,6 +1340,8 @@ class SettingsDialog(QDialog):
 
     def _load_table(self):
         self._loading = True
+        if isinstance(getattr(self, '_resolve_generations', None), dict):
+            self._resolve_generations.clear()
         alerts = self.config.get('alerts', [])
         self.table.setRowCount(len(alerts))
         dir_items = ['below', 'above', 'both']
@@ -2118,7 +1386,7 @@ class SettingsDialog(QDialog):
         combo = QComboBox()
         if labels:
             # 中文显示，英文存储
-            for label_item, data_val in zip(labels, items):
+            for label_item, data_val in zip(labels, items, strict=False):
                 combo.addItem(label_item, data_val)
             # 选中匹配的英文值
             idx = items.index(value) if value in items else 0
@@ -2172,11 +1440,19 @@ class SettingsDialog(QDialog):
         """
         for row in range(self.table.rowCount()):
             if self.table.cellWidget(row, 8) is btn:
+                generations = getattr(self, '_resolve_generations', None)
+                if isinstance(generations, dict):
+                    for col in (0, 1):
+                        item = self.table.item(row, col)
+                        if item is not None:
+                            generations.pop(id(item), None)
                 self.table.removeRow(row)
                 return
 
     def _on_code_changed(self, row, col):
         """代码列变化→解析名称；名称列输入（代码还为空）→反查代码"""
+        if getattr(self, '_closed', False):
+            return
         if self._block_signals or getattr(self, '_loading', False):
             return
         if col not in (0, 1):
@@ -2189,9 +1465,7 @@ class SettingsDialog(QDialog):
         if not text:
             code_item = item if col == 0 else self.table.item(row, 0)
             if code_item is not None:
-                request_key = id(code_item)
-                self._resolve_generations[request_key] = (
-                    self._resolve_generations.get(request_key, 0) + 1)
+                _bump_resolve_generation(self, id(code_item))
             return
 
         if col == 1:
@@ -2201,9 +1475,7 @@ class SettingsDialog(QDialog):
                 return
             if code_item.text().strip():
                 # 手动改名称时，使该行尚未返回的代码解析失效，避免旧结果覆盖新名称。
-                request_key = id(code_item)
-                self._resolve_generations[request_key] = (
-                    self._resolve_generations.get(request_key, 0) + 1)
+                _bump_resolve_generation(self, id(code_item))
                 return
             target_item, name_item = code_item, item
         else:
@@ -2222,16 +1494,21 @@ class SettingsDialog(QDialog):
         # 旧线程已结束但排队中的回调会把候选写进新线程的行 —— 名称/代码错挂到别的股票。
         # 绑定后既不用 wait 阻塞界面，也不用担心误删引用（运行中的 QThread 被 GC 会 abort）。
         request_key = id(target_item)
-        generation = self._resolve_generations.get(request_key, 0) + 1
-        self._resolve_generations[request_key] = generation
-        th = _StockResolveThread(text)
+        _bump_resolve_generation(self, request_key)
+        generation = self._resolve_generations[request_key]
+        # 防抖 200ms：同一格连续编辑会取消上一个还在等待的线程，只发最后一次请求
+        th = _StockResolveThread(text, debounce=0.2)
         th._generation = generation
         th._request_key = request_key
         th._row = row
         th._item = target_item
         th._name_item = name_item
+        latest_map = getattr(self, '_resolve_latest', None)
+        if isinstance(latest_map, dict):
+            latest_map[request_key] = th
         th.finished_resolve.connect(lambda cands, t=th: self._on_resolve_done(cands, t))
         self._resolve_thread = th
+        _track_resolve_thread(th)
         # 保住仍在跑的线程引用（PySide6 不会替运行中的 QThread 兜住 Python 引用）
         self._resolve_threads = [t for t in getattr(self, '_resolve_threads', []) if t.isRunning()]
         self._resolve_threads.append(th)
@@ -2239,6 +1516,8 @@ class SettingsDialog(QDialog):
 
     def _on_resolve_done(self, candidates, thread):
         """异步查询完成回调(在主线程执行)；只写发起这次查询的那一行"""
+        if getattr(self, '_closed', False):
+            return                       # 对话框已销毁：不再触碰已删除的控件
         if not candidates:
             return
         request_key = getattr(thread, '_request_key', None)
@@ -2276,6 +1555,30 @@ class SettingsDialog(QDialog):
             if name_item:
                 name_item.setText(chosen[1] or '')
             self._block_signals = False
+
+    def done(self, result):
+        """对话框关闭（保存/取消/关闭按钮）时收尾在途解析请求。
+
+        失效 generation、取消防抖中的线程并断开信号，回调不会再落到已销毁的
+        表格/控件上；线程本身由模块级注册表保活到真正结束。
+        """
+        self._closed = True
+        generations = getattr(self, '_resolve_generations', None)
+        if isinstance(generations, dict):
+            generations.clear()
+        latest_map = getattr(self, '_resolve_latest', None)
+        if isinstance(latest_map, dict):
+            for th in list(latest_map.values()):
+                if hasattr(th, 'cancel'):
+                    th.cancel()
+            latest_map.clear()
+        for th in list(getattr(self, '_resolve_threads', [])):
+            try:
+                th.finished_resolve.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        self._resolve_threads = []
+        super().done(result)
 
     def _on_us_enable_toggled(self, checked):
         """「启用美股」勾选联动
@@ -2330,7 +1633,17 @@ class SettingsDialog(QDialog):
             row_label = f'第 {row + 1} 行'
 
             code = code_item.text().strip() if code_item else ''
+            name_text = name_item.text().strip() if name_item else ''
+            target_text = target_item.text().strip() if target_item else ''
+            target_pct_text = pct_target_item.text().strip() if pct_target_item else ''
+            position = pos_combo.currentText() if pos_combo else ''
+            note = note_item.text().strip() if note_item else ''
             if not code:
+                # 完全空白的行直接忽略；填了其它内容却没有代码的行必须报错，
+                # 否则点保存就静默丢掉（名称反查尚未回填时最容易触发）
+                if any((name_text, target_text, target_pct_text, position, note)):
+                    errors.append(
+                        f'{row_label}：缺少代码（请填写代码，或等待名称解析完成后再保存）')
                 continue
 
             # 代码格式：A 股归一小写/s_ 前缀；美股统一大写；北交所明确拒绝。
@@ -2355,10 +1668,9 @@ class SettingsDialog(QDialog):
                 continue
             seen_codes.add(code)
 
-            name = name_item.text().strip() if name_item else code
+            name = name_text or code
 
             target = None
-            target_text = target_item.text().strip() if target_item else ''
             if target_text:
                 target = _finite_float(target_text)
                 if target is None or target <= 0:
@@ -2366,7 +1678,6 @@ class SettingsDialog(QDialog):
                     continue
 
             target_pct = None
-            target_pct_text = pct_target_item.text().strip() if pct_target_item else ''
             if target_pct_text:
                 target_pct = _finite_float(target_pct_text)
                 if target_pct is None or target_pct == 0:
@@ -2379,8 +1690,6 @@ class SettingsDialog(QDialog):
             if direction not in VALID_DIRECTIONS or pct_dir not in VALID_DIRECTIONS:
                 errors.append(f'{row_label}：预警方向不合法')
                 continue
-            position = pos_combo.currentText() if pos_combo else ''
-            note = note_item.text().strip() if note_item else ''
 
             alerts.append({
                 'code': code,
@@ -2410,11 +1719,16 @@ class SettingsDialog(QDialog):
         # 必须一并保存：start_monitor() 会读 config['tdx_host'] 覆盖 price_alert 的节点表，
         # 漏存则界面上填的自定义 TDX 服务器每次重启都丢失（原先就是这个问题）
         self.config['tdx_host'] = self.tdx_host_edit.text().strip()
-        # Alpaca：只同步开关状态。凭证由勾选时的弹窗加密写入（api_key_enc/secret_enc），
+        # Alpaca：只同步开关/代理。凭证由勾选时的弹窗加密写入（api_key_enc/secret_enc），
         # 这里不能重建整个 alpaca 段，否则会把密文凭证字段覆盖丢失
         if not isinstance(self.config.get('alpaca'), dict):
             self.config['alpaca'] = {}
         self.config['alpaca']['enabled'] = self.us_enable_check.isChecked()
+        proxy_text = self.alpaca_proxy_edit.text().strip() if hasattr(self, 'alpaca_proxy_edit') else ''
+        if proxy_text:
+            self.config['alpaca']['proxy'] = proxy_text
+        else:
+            self.config['alpaca'].pop('proxy', None)
         self.config['alerts'] = alerts
 
         if save_config(self.config):
@@ -2442,6 +1756,8 @@ class FloatingWindow(QWidget):
         self._settings_dialog = None
         self._shutting_down = False
         self._last_quotes = {}
+        self._source_health_snapshot = None
+        self._moved = False
         self.us_name_backfilled.connect(self._on_us_name_backfilled)
 
         # 系统托盘
@@ -2458,7 +1774,7 @@ class FloatingWindow(QWidget):
 
         self._init_window()
         self._init_ui()
-        self._move_to_bottom_right()
+        self._restore_window_position()
 
         # auto 模式下每 30 秒检测屏幕颜色（截图 + 200 点采样开销不小，10s 仍偏频繁）
         self._theme_timer = QTimer(self)
@@ -2478,7 +1794,7 @@ class FloatingWindow(QWidget):
         self.setMaximumWidth(320)
 
     def _init_ui(self):
-        self.setStyleSheet(f'FloatingWindow {{ background: transparent; }}')
+        self.setStyleSheet('FloatingWindow { background: transparent; }')
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
         outer.setSpacing(0)
@@ -2567,6 +1883,13 @@ class FloatingWindow(QWidget):
         self.source_label.setToolTip('A 股数据源健康状态')
         h.addWidget(self.source_label)
 
+        # 美股实时流状态：绿=已连接 / 黄=连接中 / 红=认证或连接失败 / 灰=休市或未启用
+        self.us_status_label = QLabel('US')
+        self.us_status_label.setStyleSheet(f'color: {COLOR_FLAT}; font-size: 8px;')
+        self.us_status_label.setToolTip('美股实时流状态')
+        self.us_status_label.setVisible(False)
+        h.addWidget(self.us_status_label)
+
         h.addStretch()
 
         # 右侧：设置（保存时自动刷新配置）
@@ -2584,16 +1907,17 @@ class FloatingWindow(QWidget):
         parent_layout.addWidget(bar)
 
     def mousePressEvent(self, event: QMouseEvent):
-        if event.button() == Qt.LeftButton:
-            if self.container.underMouse() or self.childAt(event.pos()) is None:
-                self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-                event.accept()
+        if event.button() == Qt.LeftButton and (
+                self.container.underMouse() or self.childAt(event.pos()) is None):
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent):
         if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
             # 钳制在屏幕内：拖出边界后既看不见也点不到（双击关闭也够不着），
             # 而托盘「显示」只是 show()，窗口等于找不回
             self.move(self._clamp_into_screen(event.globalPosition().toPoint() - self._drag_offset))
+            self._moved = True
             event.accept()
 
     def _clamp_into_screen(self, pos: QPoint) -> QPoint:
@@ -2629,7 +1953,7 @@ class FloatingWindow(QWidget):
         if getattr(self, '_repositioned_on_show', False):
             return
         self._repositioned_on_show = True
-        QTimer.singleShot(0, self._move_to_bottom_right)
+        QTimer.singleShot(0, self._reapply_initial_position)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         """双击任意位置关闭程序"""
@@ -2643,7 +1967,9 @@ class FloatingWindow(QWidget):
         self._tray_icon.setToolTip('Stock Monitor')
         self._tray_icon.activated.connect(self._on_tray_activated)
 
-        menu = QMenu()
+        # QMenu 必须挂 parent 且保留引用：setContextMenu 不接管所有权，
+        # 局部变量离开作用域后 QMenu 被销毁，托盘右键菜单会悬空（不显示或崩溃）
+        menu = QMenu(self)
         show_action = QAction('显示悬浮窗', menu)
         show_action.triggered.connect(self.show)
         quit_action = QAction('退出', menu)
@@ -2651,6 +1977,7 @@ class FloatingWindow(QWidget):
         menu.addAction(show_action)
         menu.addSeparator()
         menu.addAction(quit_action)
+        self._tray_menu = menu
         self._tray_icon.setContextMenu(menu)
         self._tray_icon.show()
 
@@ -2686,6 +2013,23 @@ class FloatingWindow(QWidget):
         x = screen.right() - w - 20
         y = screen.bottom() - h - 20
         self.move(max(0, x), max(0, y))
+
+    def _restore_window_position(self):
+        """恢复上次关闭时的窗口位置（钳制到屏幕内），没有记录则贴右下角。"""
+        pos = _parse_window_pos(getattr(self, 'config', None))
+        if pos is not None:
+            self._restored_from_config = True
+            self.move(self._clamp_into_screen(pos))
+        else:
+            self._restored_from_config = False
+            self._move_to_bottom_right()
+
+    def _reapply_initial_position(self):
+        """首次 show 后补一次定位（X11 窗口管理器可能在 map 时重排）。"""
+        if getattr(self, '_restored_from_config', False):
+            self.move(self._clamp_into_screen(self.pos()))
+        else:
+            self._move_to_bottom_right()
 
     def _rebuild_cards(self):
         while self.list_layout.count() > 1:
@@ -2736,8 +2080,12 @@ class FloatingWindow(QWidget):
             list_content_h = 0
         total_h = OUTER_MARGIN_H + CONTAINER_BORDER_H + list_content_h + BOTTOM_BAR_H + BUFFER_H
 
-        # 300 而不是 280：卡片单行含更新时间需要 292，280 会让它一上线就被裁掉
-        self.resize(300, total_h)
+        # 300 而不是 280：卡片单行含更新时间需要 292，280 会让它一上线就被裁掉；
+        # 已处于允许区间内的用户宽度保留，避免每次重建卡片都被重置回 300
+        width = self.width()
+        if not (self.minimumWidth() <= width <= self.maximumWidth()):
+            width = 300
+        self.resize(width, total_h)
         self._apply_time_column_visibility()
         # 重置滚动区域最小高度
         self.scroll.setMinimumHeight(0)
@@ -2777,7 +2125,8 @@ class FloatingWindow(QWidget):
         self.list_widget.setStyleSheet(f'QWidget {{ background: {get_color("bg")}; }}')
         # 底栏标签
         self.update_label.setStyleSheet(f'color: {get_color("text_dim")}; font-size: 9px;')
-        self.source_label.setStyleSheet(f'color: {get_color("text_dim")}; font-size: 8px;')
+        self._render_source_health()
+        self._update_us_status()
         self.btn_settings.setStyleSheet(
             f'QPushButton {{ background: {get_color("bg_light")}; color: {get_color("text")};'
             f'  border: 1px solid {get_color("border")}; border-radius: 4px; font-size: 11px; }}'
@@ -2795,6 +2144,7 @@ class FloatingWindow(QWidget):
         # 对话框以 self 为 parent，exec 返回后仍作为子对象存活（含整张表）：
         # 每打开一次就泄漏一份，长期挂机 + 频繁改设置会持续吃内存
         dlg.deleteLater()
+        self._settings_dialog = None
 
     def _on_config_changed(self, new_config):
         self.config = new_config
@@ -2812,19 +2162,19 @@ class FloatingWindow(QWidget):
         was_running = old is not None and old.isRunning()
         if was_running:
             old.stop()
-            if not old.wait(2000):
+            if old.wait(300):
+                # 旧线程已退出：start_monitor 会重建卡片并立刻拉起新线程
+                self.start_monitor()
+            else:
                 # 旧线程还卡在一次取数里。此时直接 start_monitor() 会被它的
                 # isRunning() 守卫挡掉，新线程永远建不起来 —— 行情从此永久停更。
-                print('[Monitor] 旧取数线程 2 秒内未退出，等它真正结束后自动重启')
+                print('[Monitor] 旧取数线程 300ms 内未退出，等它真正结束后自动重启')
                 old.finished.connect(self._restart_monitor)
-        self._rebuild_cards()
-        if was_running:
-            # 没等到退出时已挂 finished→_restart_monitor，由它负责重启
-            if old.isFinished():
-                self.start_monitor()
+                self._rebuild_cards()
         else:
             # 线程早已死掉/还没启动过（状态红点）：只重建卡片的话，用户改完设置
             # 看到的是新股票列表配旧行情，且要再等 5 秒自愈才动。立即拉起。
+            self._rebuild_cards()
             self._restart_monitor()
 
     def _apply_alpaca_config(self):
@@ -2835,6 +2185,8 @@ class FloatingWindow(QWidget):
         alc = self.config.get('alpaca')
         if not isinstance(alc, dict):
             alc = {}
+        # 代理：留空用环境变量/默认 127.0.0.1:7890，填 direct 直连
+        alpaca_history.configure_proxy(str(alc.get('proxy') or ''))
         # 凭证从密文字段解密后只进内存（alpaca_history 模块级），不打印到任何日志
         key, secret = secret_store.load_alpaca_creds(alc)
         alpaca_history.configure(key, secret)
@@ -2848,6 +2200,9 @@ class FloatingWindow(QWidget):
             alpaca_stream.ensure_started(us_codes)
         else:
             alpaca_stream.stop()
+        updater = getattr(self, '_update_us_status', None)
+        if callable(updater):
+            updater()
 
     def _backfill_us_names(self):
         """后台给名称为空的美股代码自动补名称
@@ -2948,17 +2303,6 @@ class FloatingWindow(QWidget):
         self.worker = worker
         worker.start()
 
-    def stop_monitor(self):
-        if self.worker:
-            self.worker.stop()
-            if not self.worker.wait(2000):
-                # 线程还在跑时不能丢引用：QThread 对象被 GC 会在运行中析构，Qt 直接 abort
-                print('[Monitor] 取数线程 2 秒内未退出，保留引用直到其自行结束')
-            else:
-                self.worker = None
-        alpaca_stream.stop()   # 停实时流线程（daemon，随进程退出也会自己结束）
-        self.status_dot.setStyleSheet(f'color: {COLOR_FLAT}; font-size: 9px;')
-
     def show_kline_for_card(self, code, name, mouse_pos, period='1min'):
         """Show kline tooltip instantly from cache (zero latency)
         period: '1min' | 'daily' | 'weekly'
@@ -2984,7 +2328,7 @@ class FloatingWindow(QWidget):
         size_key = self.config.get('kline_size', 'small')
         if self._kline_tooltip is None:
             self._kline_tooltip = KlineTooltip(size_key, main_window=self)
-        elif self._kline_tooltip.size_key != size_key if hasattr(self._kline_tooltip, 'size_key') else True:
+        elif self._kline_tooltip.size_key != size_key:
             # 尺寸变更时重建
             self._kline_tooltip.close()
             self._kline_tooltip = KlineTooltip(size_key, main_window=self)
@@ -3056,8 +2400,6 @@ class FloatingWindow(QWidget):
         """预警触发时显示系统托盘通知并唤醒窗口"""
         name = data.get('name', '')
         message = data.get('message', '')
-        code = data.get('code', '')
-        price = data.get('price')
         if self._tray_icon and self._tray_icon.isSystemTrayAvailable():
             self._tray_icon.showMessage(
                 f'{name} 预警触发',
@@ -3101,6 +2443,21 @@ class FloatingWindow(QWidget):
         """刷新底栏数据源健康提示：可用/总数，被临时屏蔽的源列在 tooltip。"""
         if not isinstance(snapshot, dict) or not snapshot:
             return
+        self._source_health_snapshot = snapshot
+        total = len(snapshot)
+        available = total - sum(
+            1 for info in snapshot.values() if not info.get('available'))
+        self.source_label.setText(f'源 {available}/{total}')
+        self._render_source_health()
+        self._update_us_status()
+
+    def _render_source_health(self):
+        """按最近一次快照重绘数据源健康颜色/提示（主题切换后也要保持）。"""
+        snapshot = getattr(self, '_source_health_snapshot', None)
+        if not isinstance(snapshot, dict) or not snapshot:
+            self.source_label.setStyleSheet(
+                f'color: {get_color("text_dim")}; font-size: 8px;')
+            return
         total = len(snapshot)
         disabled = [
             str(info.get('label') or name)
@@ -3108,11 +2465,9 @@ class FloatingWindow(QWidget):
             if not info.get('available')
         ]
         available = total - len(disabled)
-        self.source_label.setText(f'源 {available}/{total}')
         if not disabled:
             self.source_label.setStyleSheet(
-                f'color: {get_color("text_dim")}; font-size: 8px;'
-            )
+                f'color: {get_color("text_dim")}; font-size: 8px;')
             self.source_label.setToolTip('A 股数据源全部可用')
             return
         color = COLOR_ALERT if available == 0 else COLOR_FLAT
@@ -3121,11 +2476,52 @@ class FloatingWindow(QWidget):
             '临时屏蔽: ' + '、'.join(disabled) + '\n屏蔽 300 秒后自动恢复'
         )
 
+    def _update_us_status(self):
+        """底栏 US 状态灯：把 Alpaca 认证/代理/断线错误显示出来，而不是只写日志。"""
+        label = getattr(self, 'us_status_label', None)
+        if label is None:
+            return
+        config = getattr(self, 'config', None)
+        if not isinstance(config, dict):
+            label.setVisible(False)
+            return
+        alc = config.get('alpaca')
+        if not isinstance(alc, dict):
+            alc = {}
+        has_us = any(is_us_symbol(item.get('code', ''))
+                     for item in config.get('alerts', []) if isinstance(item, dict))
+        if not (alc.get('enabled') and has_us):
+            label.setVisible(False)
+            return
+        get_status = getattr(alpaca_stream, 'get_status', None)
+        status = get_status() if callable(get_status) else {}
+        state = status.get('state', 'idle') if isinstance(status, dict) else 'idle'
+        colors = {
+            'connected': COLOR_DOWN,
+            'connecting': '#f0ad4e',
+            'error': COLOR_ALERT,
+            'idle': COLOR_FLAT,
+        }
+        label.setVisible(True)
+        label.setStyleSheet(f'color: {colors.get(state, COLOR_FLAT)}; font-size: 8px;')
+        message = status.get('message', '') if isinstance(status, dict) else ''
+        host = getattr(alpaca_history, 'PROXY_HOST', '')
+        port = getattr(alpaca_history, 'PROXY_PORT', '')
+        proxy_text = f'{host}:{port}' if host else '直连'
+        label.setToolTip(f'美股实时流: {message or state}\n代理: {proxy_text}')
+
     def closeEvent(self, event):
         # 先落关闭标记：worker.finished 的自愈回调据此不再重建线程
         self._shutting_down = True
+        if getattr(self, '_moved', False) and isinstance(getattr(self, 'config', None), dict):
+            self.config['window_pos'] = [self.x(), self.y()]
+            try:
+                save_config(self.config)
+            except Exception as e:
+                print(f'[Config] 保存窗口位置失败: {e}')
         if getattr(self, '_theme_timer', None) is not None:
             self._theme_timer.stop()
+        _wait_live_resolve_threads(1.0)
         if self._kline_tooltip is not None:
             self._kline_tooltip.close()
             self._kline_tooltip = None
@@ -3158,6 +2554,17 @@ class FloatingWindow(QWidget):
 # ============================================================
 # 入口
 # ============================================================
+def _parse_window_pos(config):
+    """从配置读取上次保存的窗口坐标；缺失/格式不对返回 None。"""
+    saved = config.get('window_pos') if isinstance(config, dict) else None
+    if isinstance(saved, (list, tuple)) and len(saved) == 2:
+        try:
+            return QPoint(int(saved[0]), int(saved[1]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def _ensure_positionable_platform():
     """Wayland 下强制走 xcb（XWayland），否则本程序的窗口定位全部失效。
 

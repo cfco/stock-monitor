@@ -8,7 +8,7 @@ _SCRIPTS = os.path.join(os.path.dirname(_HERE), 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import price_alert  # noqa: E402
+import price_alert
 
 
 # 用假 opener 替换模块级 _HTTP_OPENER，避免真实网络请求

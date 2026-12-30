@@ -11,10 +11,9 @@ for _p in (_ROOT, _SCRIPTS):
         sys.path.insert(0, _p)
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-import pytest
-
-import price_alert
 import alpaca_history as al
+import price_alert
+import pytest
 
 
 # ============================================================
@@ -44,7 +43,7 @@ class _FakeResponse:
 
 def _u(text):
     """smartbox v=2 把中文写成 \\uXXXX 字面量"""
-    return ''.join('\\u%04x' % ord(c) for c in text)
+    return ''.join(f'\\u{ord(c):04x}' for c in text)
 
 
 @pytest.fixture
@@ -168,9 +167,9 @@ def test_alpaca_lazy_load_when_cache_empty(monkeypatch):
 # ============================================================
 # 解析线程与设置页接线（Qt offscreen）
 # ============================================================
-from PySide6.QtWidgets import QApplication, QInputDialog  # noqa: E402
+from PySide6.QtWidgets import QApplication, QInputDialog
 
-import floating_window as fw  # noqa: E402
+import floating_window as fw
 
 
 @pytest.fixture(scope='module')

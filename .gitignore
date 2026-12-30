@@ -9,6 +9,10 @@ dist/
 *.spec
 !StockMonitor.spec
 
+# 工具缓存
+.pytest_cache/
+.ruff_cache/
+
 # IDE
 .idea/
 .trae/

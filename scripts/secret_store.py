@@ -25,6 +25,7 @@ import base64
 import ctypes
 import json
 import sys
+
 # 注意：不要 import ctypes.wintypes —— 它在本文件中未使用，且在部分
 # Linux Python 版本上导入会抛异常，会导致打包产物一启动就崩
 
@@ -57,9 +58,12 @@ def _make_blob(data):
 
 
 def _free_blob(blob):
-    """释放 DPAPI 输出的 LocalAlloc 缓冲区"""
+    """释放 DPAPI 输出的 LocalAlloc 缓冲区（显式声明原型，避免 64 位指针截断）"""
     if blob.pbData:
-        ctypes.windll.kernel32.LocalFree(blob.pbData)
+        local_free = ctypes.windll.kernel32.LocalFree
+        local_free.argtypes = [ctypes.c_void_p]
+        local_free.restype = ctypes.c_void_p
+        local_free(ctypes.cast(blob.pbData, ctypes.c_void_p))
 
 
 def encrypt(plain):
@@ -69,16 +73,15 @@ def encrypt(plain):
     _require_secure_storage()
     data = plain.encode('utf-8')
     if _IS_WINDOWS:
-        in_blob, in_buf = _make_blob(data)          # in_buf 保引用防 GC
-        ent_blob, ent_buf = _make_blob(_ENTROPY)
+        in_blob, _in_buf = _make_blob(data)         # 保引用防 GC
+        ent_blob, _ent_buf = _make_blob(_ENTROPY)
         out_blob = _DATA_BLOB()
         ok = ctypes.windll.crypt32.CryptProtectData(
             ctypes.byref(in_blob), None, ctypes.byref(ent_blob),
             None, None, 0x01,  # CRYPTPROTECT_UI_FORBIDDEN：不弹任何系统 UI
             ctypes.byref(out_blob))
         if not ok:
-            raise OSError('DPAPI CryptProtectData 失败: %s' %
-                          ctypes.GetLastError())
+            raise OSError(f'DPAPI CryptProtectData 失败: {ctypes.GetLastError()}')
         try:
             raw = ctypes.string_at(out_blob.pbData, out_blob.cbData)
         finally:
@@ -96,8 +99,8 @@ def decrypt(cipher_b64):
         print('[SecretStore] 密文 base64 解析失败，按无凭证处理')
         return ''
     if _IS_WINDOWS:
-        in_blob, in_buf = _make_blob(raw)
-        ent_blob, ent_buf = _make_blob(_ENTROPY)
+        in_blob, _in_buf = _make_blob(raw)
+        ent_blob, _ent_buf = _make_blob(_ENTROPY)
         out_blob = _DATA_BLOB()
         ok = ctypes.windll.crypt32.CryptUnprotectData(
             ctypes.byref(in_blob), None, ctypes.byref(ent_blob), None, None,

@@ -12,7 +12,7 @@ _SCRIPTS = os.path.join(os.path.dirname(_HERE), 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import price_alert  # noqa: E402
+import price_alert
 
 
 # ------------------------------------------------------------------

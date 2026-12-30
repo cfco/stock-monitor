@@ -33,10 +33,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      # 依赖锁定在 uv.lock（含 pytest/ruff dev 组），CI 用 --frozen 保证可复现
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.12'
+          enable-cache: true
 
       # 单测里有 Qt 控件用例（卡片布局、设置对话框、取数线程），offscreen 平台插件
       # 仍然要链接 libEGL/libGL/xcb —— 这套系统依赖此前只加在 build-linux 上，
@@ -52,15 +54,16 @@ jobs:
             libxcb-xinerama0 libxcb-xkb1
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest
+        run: uv sync --frozen
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
 
       # 不用 -q：offscreen 下真出问题时要能直接看到回溯，而不是只有一行 exit code
       - name: Run tests
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest tests/ --tb=short
+        run: uv run pytest tests/ --tb=short
 
   # ---------------- 发布决策：仓库可见性 + 本次要用的 tag ----------------
   # 单独跑一次算清楚，两个构建 job 只读 output：避免各查一遍 API、
@@ -136,7 +139,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install -r requirements.txt pyinstaller pytest
+
+      # Windows 专属路径（DPAPI 真加解密）只在 Windows runner 上能跑到
+      - name: Run tests (Windows)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests/ --tb=short
 
       # 产物里随包的默认配置必须用模板：直接用本机 scripts/watchlist_config.json
       # 会把开发者自己的自选股（含加密凭证）打进对外发布的 exe
